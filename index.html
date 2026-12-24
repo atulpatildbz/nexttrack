@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VibeEngine — Zero-Spotify Open Music Recommender</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div class="container">
+  <header>
+    <div class="brand">
+      <div class="logo">V</div>
+      <div>
+        <h1>VibeEngine</h1>
+        <p>Zero-Spotify Hybrid Recommender (Neon High + Claude 5.6 High) • 100% Browser-Native</p>
+      </div>
+    </div>
+    <div id="loadStatus" class="pill-status">Loading 30,000-track model...</div>
+  </header>
+
+  <div id="loaderCard" class="card">
+    <div id="loaderText" style="font-size:13px;color:var(--muted)">Fetching distilled Neon + Claude hybrid graph (~5 MB gzipped)...</div>
+    <div class="loader-bar"><div id="loaderFill" class="loader-fill"></div></div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="radio">Song Radio</button>
+    <button class="tab" data-tab="mixes">Daily Mixes (Auto-Cluster)</button>
+    <button class="tab" data-tab="bandit">Bandit DJ (LinTS)</button>
+    <button class="tab" data-tab="about">How It Works &amp; Benchmarks</button>
+  </div>
+
+  <!-- NOW PLAYING BAR (30s iTunes Preview + YTM Full Link + Bandit Feedback) -->
+  <div id="nowPlayingCard" class="card now-playing hidden">
+    <img id="npArt" class="art" alt="cover" />
+    <div class="np-info">
+      <div id="npTitle" class="np-title">—</div>
+      <div id="npArtist" class="np-artist">—</div>
+      <div class="btn-row" style="margin-top:8px">
+        <button class="btn sm" onclick="window.vibeFeedback('like', 1.0)">Like (+1.0)</button>
+        <button class="btn sm sec" onclick="window.vibeFeedback('complete', 0.6)">Good (+0.6)</button>
+        <button class="btn sm danger" onclick="window.vibeFeedback('skip', -0.5)">Skip (-0.5)</button>
+        <a id="npYtm" class="btn sm sec" target="_blank" rel="noopener">Open in YouTube Music ↗</a>
+      </div>
+    </div>
+    <audio id="audioPlayer" controls></audio>
+  </div>
+
+  <!-- TAB 1: SONG RADIO -->
+  <section id="tab-radio">
+    <div class="card">
+      <div class="search-wrap">
+        <input id="searchInput" type="text" placeholder="Search 30,000 songs or artists (e.g. Radiohead, Kendrick Lamar, Miles Davis, Nujabes)..." autocomplete="off" />
+        <div id="searchDrop" class="dropdown"></div>
+      </div>
+
+      <div id="seedChips" class="chips"></div>
+
+      <div style="font-size:11.5px;color:var(--muted);margin-top:10px">Quick presets:</div>
+      <div id="presetChips" class="chips"></div>
+
+      <div class="controls">
+        <div class="ctrl">
+          <label>Discovery Knob (θ) <strong id="thetaVal">0.45 • Balanced</strong></label>
+          <input id="thetaSlider" type="range" min="0" max="1" step="0.05" value="0.45" />
+        </div>
+        <div class="ctrl">
+          <label>Max Songs / Artist <strong id="capVal">2</strong></label>
+          <input id="capSlider" type="range" min="1" max="5" step="1" value="2" />
+        </div>
+        <div class="ctrl">
+          <label>Freshness Exploration <strong id="freshVal">On (Spotify-style)</strong></label>
+          <input id="freshSlider" type="range" min="0" max="0.35" step="0.05" value="0.15" />
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button id="genBtn" class="btn">Generate Radio</button>
+        <button id="banditPickBtn" class="btn sec">Let LinTS Bandit Pick θ</button>
+        <button id="copyBtn" class="btn sec">Copy Queue</button>
+        <button id="clearSeedsBtn" class="btn sec">Clear Seeds</button>
+      </div>
+    </div>
+
+    <div id="radioOutCard" class="card hidden">
+      <div id="radioStats" class="stats-bar"></div>
+      <div id="radioList" class="track-list"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: DAILY MIXES (AUTO TASTE CLUSTERING) -->
+  <section id="tab-mixes" class="hidden">
+    <div class="card">
+      <h3 style="margin:0 0 6px;font-size:15px">Spotify-Style Daily Mixes (Taste-Cluster Decomposition)</h3>
+      <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">
+        Averaging a mixed history (e.g., Indie + Hip-Hop + Jazz) into one centroid gives muddy tracks. Paste 6+ songs below (one per line, <code>Artist - Title</code>) or load the mixed sample. VibeEngine clusters them in 64-dim Two-Tower space into separate coherent mixes.
+      </p>
+      <textarea id="mixPaste" rows="7" placeholder="Radiohead - Weird Fishes&#10;Tame Impala - Let It Happen&#10;Kendrick Lamar - Money Trees&#10;MF DOOM - Rapp Snitch Knishes&#10;Miles Davis - So What&#10;Sade - Smooth Operator"></textarea>
+      <div class="btn-row">
+        <button id="runMixBtn" class="btn">Cluster &amp; Build Daily Mixes</button>
+        <button id="loadSampleMixBtn" class="btn sec">Load 12-Song Multi-Genre Sample</button>
+      </div>
+      <div id="mixStatus" style="font-size:12px;color:var(--muted);margin-top:8px"></div>
+    </div>
+    <div id="mixGrid" class="mix-grid"></div>
+  </section>
+
+  <!-- TAB 3: BANDIT DJ -->
+  <section id="tab-bandit" class="hidden">
+    <div class="card">
+      <h3 style="margin:0 0 6px;font-size:15px">LinTS Contextual Bandit (BaRT-style Online Policy)</h3>
+      <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">
+        Linear Thompson Sampling with forgetting (<code>g = 0.995</code>) runs directly in your browser and persists in <code>localStorage</code>. Rate tracks while auditioning previews (Like +1.0, Good +0.6, Skip -0.5) to adapt the Discovery Knob θ automatically.
+      </p>
+      <div id="banditArms" class="bandit-arms"></div>
+      <div class="btn-row">
+        <button id="banditSampleBtn" class="btn">Sample Arm &amp; Refresh Radio</button>
+        <button id="banditExportBtn" class="btn sec">Download Propensity Log (.jsonl)</button>
+        <button id="banditResetBtn" class="btn danger">Reset Bandit State</button>
+      </div>
+      <div id="banditLogSummary" style="font-size:12px;color:var(--muted);margin-top:10px"></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: ABOUT & BENCHMARKS -->
+  <section id="tab-about" class="hidden">
+    <div class="card">
+      <h3 style="margin:0 0 8px;font-size:15px">How VibeEngine Works Without Spotify</h3>
+      <p style="font-size:13px;color:var(--muted);line-height:1.6">
+        VibeEngine was trained with <strong>0% Spotify data and 0% Spotify API calls</strong> on 10,642 public CC0 Deezer playlists (30,000 tracks, 8,995 artists, 791,462 interactions) by <strong>Gemini Neon (High)</strong> and <strong>Claude Opus 5.6 (High)</strong>.
+      </p>
+      <ul style="font-size:13px;color:var(--muted);line-height:1.65;padding-left:18px">
+        <li><strong>Stage 1 (Distilled Hybrid Graph):</strong> Combines Neon's closed-form <code>EASE^R</code>, <code>RP3beta</code>, and <code>ItemKNN-BM25</code> with Claude 5.6's M4-trained <code>SASRec</code> (half-shuffled + SVD-init) and <code>Two-Tower</code> embeddings into a compact 30k × 48 neighbor graph + 64-dim <code>int8</code> embeddings (~4.5 MB gzipped).</li>
+        <li><strong>Stage 3 (In-Browser Spotify Slate Policy):</strong> Runs Discovery Knob popularity debiasing (<code>gamma_max = 0.9</code>), hard artist/album/gap-capped MMR (stopping YouTube Music's 22–26% seed-artist repetition), K-Means++ Daily Mix clustering, and LinTS Thompson Sampling directly in your browser.</li>
+        <li><strong>Locked Test Results (922 unseen playlists):</strong> Full Neon+Claude LambdaMART reached <code>0.3304</code> Seed-1 NDCG@10 (<code>+7.67%</code> over EASE^R, p&lt;0.05) and <code>0.1585</code> Zero-Shot on 1,000 real Spotify MPD playlists (<code>+12.94%</code> over EASE^R).</li>
+        <li><strong>Live YouTube Music Audit (24 identical seeds):</strong> Cut seed-artist share in top 30 from <code>22.2%</code> → <code>6.5%</code>, max same artist from <code>6.67</code> → <code>2.00</code>, repeat-call staleness from <code>96.7%</code> → <code>77.3%</code>, and raised novelty from <code>13.56</code> → <code>14.00</code> bits while matching human-curated MAEST acoustic coherence (<code>0.699</code> vs IQR <code>0.679–0.747</code>).</li>
+      </ul>
+      <div id="distillBench" style="font-size:12px;color:var(--accent);margin-top:8px"></div>
+    </div>
+  </section>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
