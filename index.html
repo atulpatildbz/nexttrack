@@ -2,145 +2,215 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VibeEngine — Zero-Spotify Open Music Recommender</title>
-  <link rel="stylesheet" href="style.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0a0b0e" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="VibeEngine" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="description" content="Song radio, daily mixes and discovery across Global, Hindi and Marathi music. Runs entirely in your browser." />
+  <title>VibeEngine</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23191c24'/%3E%3Cpath d='M6 21v-5M11 21v-9M16 21v-6M21 21v-11M26 21v-4' stroke='%23f6ad49' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M18.5 6v20' stroke='%23ff5a3c' stroke-width='2'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="style.css?v=3" />
 </head>
 <body>
-<div class="container">
-  <header>
-    <div class="brand">
-      <div class="logo">V</div>
-      <div>
-        <h1>VibeEngine</h1>
-        <p>Zero-Spotify Hybrid Recommender (Neon High + Claude 5.6 High) • 100% Browser-Native</p>
+
+<!-- Icon sprite -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-radio" viewBox="0 0 24 24"><path d="M3 16v-3M6.6 16V9M10.2 16v-5M17.4 16V8M21 16v-4"/><path d="M13.8 4v16"/></symbol>
+    <symbol id="i-mixes" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="10" rx="2.5"/><path d="M6.5 7h11M9 4h6"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24"><path d="M4.5 10a7.8 7.8 0 0 1 14-2.6L20 9M20 4.500V9h-4.500M19.500 14a7.800 7.800 0 0 1-14 2.600L4 15M4 19.500V15h4.500"/></symbol>
+    <symbol id="i-tune" viewBox="0 0 24 24"><path d="M4 7h8M18 7h2M4 17h2M12 17h8"/><circle cx="15" cy="7" r="2.700"/><circle cx="9" cy="17" r="2.700"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.500" cy="10.500" r="6"/><path d="m15 15 5 5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.200v13.600a.6.6 0 0 0 .9.500l10.700-6.800a.6.6 0 0 0 0-1L8.900 4.700a.6.6 0 0 0-.9.500Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6.500" y="5" width="4" height="14" rx="1.200" fill="currentColor" stroke="none"/><rect x="13.500" y="5" width="4" height="14" rx="1.200" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-skip" viewBox="0 0 24 24"><path d="M5.500 6v12a.6.6 0 0 0 .95.480L15 12.480a.6.6 0 0 0 0-.960L6.450 5.520A.6.6 0 0 0 5.500 6Z" fill="currentColor" stroke="none"/><path d="M18.500 5.500v13"/></symbol>
+    <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 19.500S4 14.800 4 9.300A4.300 4.300 0 0 1 12 7.100a4.300 4.300 0 0 1 8 2.200c0 5.500-8 10.200-8 10.200Z"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="5.500" r="1.500" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.500" fill="currentColor" stroke="none"/><circle cx="12" cy="18.500" r="1.500" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6.500 6.500 11 11M17.500 6.500l-11 11"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-out" viewBox="0 0 24 24"><path d="M9 5H6.500A1.500 1.500 0 0 0 5 6.500v11A1.500 1.500 0 0 0 6.500 19h11a1.500 1.500 0 0 0 1.500-1.500V15M13 5h6v6M19 5l-8.500 8.500"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.500" y="8.500" width="11" height="11" rx="2"/><path d="M15.500 5.500v-.200a1.500 1.500 0 0 0-1.500-1.300H6A1.500 1.500 0 0 0 4.500 5.500V14A1.500 1.500 0 0 0 6 15.500"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 14.500V4M8 7.500 12 3.500l4 4M6 11.500v6.500A1.500 1.500 0 0 0 7.500 19.500h9A1.500 1.500 0 0 0 18 18v-6.500"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  </defs>
+</svg>
+
+<div id="ambient" aria-hidden="true"></div>
+
+<header class="top">
+  <a class="mark" href="#radio">VibeEngine</a>
+  <span id="status" class="top-status">Loading songs</span>
+  <div id="loadBar" class="loadbar" aria-hidden="true"><i></i></div>
+</header>
+
+<main>
+  <!-- Radio -->
+  <section id="view-radio" class="view" aria-label="Radio">
+    <div class="rail">
+      <div class="search" id="searchBox">
+        <svg class="ic"><use href="#i-search"/></svg>
+        <label class="sr" for="q">Search songs or artists</label>
+        <input id="q" type="search" placeholder="Song or artist" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
+        <div id="results" class="results" hidden></div>
       </div>
+      <div class="pills" id="scenePills" role="group" aria-label="Scene"></div>
+      <div id="station"></div>
     </div>
-    <div id="loadStatus" class="pill-status">Loading 30,000-track model...</div>
-  </header>
-
-  <div id="loaderCard" class="card">
-    <div id="loaderText" style="font-size:13px;color:var(--muted)">Fetching distilled Neon + Claude hybrid graph (~5 MB gzipped)...</div>
-    <div class="loader-bar"><div id="loaderFill" class="loader-fill"></div></div>
-  </div>
-
-  <div class="tabs">
-    <button class="tab active" data-tab="radio">Song Radio</button>
-    <button class="tab" data-tab="mixes">Daily Mixes (Auto-Cluster)</button>
-    <button class="tab" data-tab="bandit">Bandit DJ (LinTS)</button>
-    <button class="tab" data-tab="about">How It Works &amp; Benchmarks</button>
-  </div>
-
-  <!-- NOW PLAYING BAR (30s iTunes Preview + YTM Full Link + Bandit Feedback) -->
-  <div id="nowPlayingCard" class="card now-playing hidden">
-    <img id="npArt" class="art" alt="cover" />
-    <div class="np-info">
-      <div id="npTitle" class="np-title">—</div>
-      <div id="npArtist" class="np-artist">—</div>
-      <div class="btn-row" style="margin-top:8px">
-        <button class="btn sm" onclick="window.vibeFeedback('like', 1.0)">Like (+1.0)</button>
-        <button class="btn sm sec" onclick="window.vibeFeedback('complete', 0.6)">Good (+0.6)</button>
-        <button class="btn sm danger" onclick="window.vibeFeedback('skip', -0.5)">Skip (-0.5)</button>
-        <a id="npYtm" class="btn sm sec" target="_blank" rel="noopener">Open in YouTube Music ↗</a>
-      </div>
+    <div class="lane">
+      <div id="radioNote"></div>
+      <div id="radioBody"></div>
     </div>
-    <audio id="audioPlayer" controls></audio>
-  </div>
+  </section>
 
-  <!-- TAB 1: SONG RADIO -->
-  <section id="tab-radio">
-    <div class="card">
-      <div class="search-wrap">
-        <input id="searchInput" type="text" placeholder="Search 30,000 songs or artists (e.g. Radiohead, Kendrick Lamar, Miles Davis, Nujabes)..." autocomplete="off" />
-        <div id="searchDrop" class="dropdown"></div>
+  <!-- Mixes -->
+  <section id="view-mixes" class="view" aria-labelledby="mixesH" hidden>
+    <h1 id="mixesH">Daily mixes</h1>
+    <p id="mixesLead" class="lead">Your taste, split into separate moods so each mix stays consistent.</p>
+    <div id="mixesBody"></div>
+  </section>
+
+  <!-- Sync -->
+  <section id="view-sync" class="view" aria-labelledby="syncH" hidden>
+    <h1 id="syncH">Bring your listening</h1>
+    <p class="lead">Matching happens on this device. Your files and pasted songs are not uploaded.</p>
+
+    <div id="syncSummary"></div>
+
+    <section class="block" aria-labelledby="lbH">
+      <h2 id="lbH">ListenBrainz</h2>
+      <p class="hint">Updates itself once set up. Plays arrive from Pano Scrobbler on Android or Web Scrobbler on desktop.</p>
+      <form id="lbForm" class="field-row">
+        <label class="sr" for="lbUser">ListenBrainz username</label>
+        <input id="lbUser" type="text" placeholder="Username" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="go" />
+        <button class="btn" type="submit" id="lbBtn">Sync</button>
+      </form>
+      <p id="lbStatus" class="status-line" role="status"></p>
+    </section>
+
+    <section class="block" aria-labelledby="tkH">
+      <h2 id="tkH">YouTube Music history</h2>
+      <p class="hint">Import <b>watch-history.json</b> from Google Takeout.</p>
+      <label class="btn file-btn" id="tkLabel">
+        <span id="tkBtnText">Choose watch-history.json</span>
+        <input id="tkFile" type="file" accept=".json" />
+      </label>
+      <p id="tkStatus" class="status-line" role="status"></p>
+      <details class="howto">
+        <summary>How to get this file<svg class="ic"><use href="#i-chev"/></svg></summary>
+        <ol>
+          <li>Open <a href="https://takeout.google.com/" target="_blank" rel="noopener">takeout.google.com</a>, tap Deselect all, then select YouTube and YouTube Music.</li>
+          <li>Under Multiple formats, change History from HTML to JSON. Under All YouTube data included, keep only History.</li>
+          <li>Google emails you a zip. Open it in Files, then choose watch-history.json here.</li>
+        </ol>
+      </details>
+    </section>
+
+    <section class="block" aria-labelledby="ptH">
+      <h2 id="ptH">Paste songs</h2>
+      <p class="hint">One per line, as Artist - Title. YouTube Music share links work too.</p>
+      <label class="sr" for="pasteBox">Songs, one per line</label>
+      <textarea id="pasteBox" rows="5" placeholder="Ajay-Atul - Khel Mandala&#10;Arijit Singh - Channa Mereya&#10;Radiohead - Weird Fishes" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+      <div class="field-row">
+        <button class="btn" type="button" data-act="paste-match">Match songs</button>
+        <button class="btn quiet" type="button" data-act="paste-clip" id="clipBtn">Paste from clipboard</button>
       </div>
+      <p id="pasteStatus" class="status-line" role="status"></p>
+    </section>
+  </section>
 
-      <div id="seedChips" class="chips"></div>
+  <!-- Tune -->
+  <section id="view-tune" class="view" aria-labelledby="tuneH" hidden>
+    <h1 id="tuneH">Tune</h1>
+    <div class="glass big">
+      <div class="glass-row">
+        <output id="thetaName" class="glass-title" for="theta">Balanced</output>
+        <span id="thetaNum" class="num">θ 0.45</span>
+      </div>
+      <div class="dial" id="tuneDial">
+        <div class="dial-stations"></div>
+        <div class="dial-needle"></div>
+        <label class="sr" for="theta">Discovery, from familiar to deep cuts</label>
+        <input id="theta" type="range" min="0" max="1" step="0.05" value="0.45" />
+      </div>
+      <div class="dial-labels"><button type="button" data-act="theta" data-v="0.1">Familiar</button><button type="button" data-act="theta" data-v="0.45">Balanced</button><button type="button" data-act="theta" data-v="0.85">Deep cuts</button></div>
+    </div>
+    <p id="tuneReadout" class="readout"></p>
 
-      <div style="font-size:11.5px;color:var(--muted);margin-top:10px">Quick presets:</div>
-      <div id="presetChips" class="chips"></div>
-
-      <div class="controls">
-        <div class="ctrl">
-          <label>Discovery Knob (θ) <strong id="thetaVal">0.45 • Balanced</strong></label>
-          <input id="thetaSlider" type="range" min="0" max="1" step="0.05" value="0.45" />
+    <div class="settings">
+      <div class="set">
+        <div><b id="capL">Songs per artist</b><span>The most you hear from any one artist</span></div>
+        <div class="stepper" role="group" aria-labelledby="capL">
+          <button type="button" data-act="cap" data-d="-1" aria-label="Fewer"><svg class="ic"><use href="#i-minus"/></svg></button>
+          <output id="capVal" class="num">2</output>
+          <button type="button" data-act="cap" data-d="1" aria-label="More"><svg class="ic"><use href="#i-plus"/></svg></button>
         </div>
-        <div class="ctrl">
-          <label>Max Songs / Artist <strong id="capVal">2</strong></label>
-          <input id="capSlider" type="range" min="1" max="5" step="1" value="2" />
-        </div>
-        <div class="ctrl">
-          <label>Freshness Exploration <strong id="freshVal">On (Spotify-style)</strong></label>
-          <input id="freshSlider" type="range" min="0" max="0.35" step="0.05" value="0.15" />
-        </div>
       </div>
-
-      <div class="btn-row">
-        <button id="genBtn" class="btn">Generate Radio</button>
-        <button id="banditPickBtn" class="btn sec">Let LinTS Bandit Pick θ</button>
-        <button id="copyBtn" class="btn sec">Copy Queue</button>
-        <button id="clearSeedsBtn" class="btn sec">Clear Seeds</button>
+      <label class="set">
+        <span class="set-t"><b>Fresh picks</b><span>Vary the list each time you ask for new picks</span></span>
+        <input id="fresh" class="switch" type="checkbox" role="switch" />
+      </label>
+      <div class="set col">
+        <div><b>Scene</b><span>Applies to search and to your radio</span></div>
+        <div class="pills" id="tunePills" role="group" aria-label="Scene"></div>
       </div>
+      <label class="set">
+        <span class="set-t"><b>Blend in other scenes</b><span>About one song in four comes from another scene</span></span>
+        <input id="blend" class="switch" type="checkbox" role="switch" />
+      </label>
     </div>
 
-    <div id="radioOutCard" class="card hidden">
-      <div id="radioStats" class="stats-bar"></div>
-      <div id="radioList" class="track-list"></div>
-    </div>
-  </section>
-
-  <!-- TAB 2: DAILY MIXES (AUTO TASTE CLUSTERING) -->
-  <section id="tab-mixes" class="hidden">
-    <div class="card">
-      <h3 style="margin:0 0 6px;font-size:15px">Spotify-Style Daily Mixes (Taste-Cluster Decomposition)</h3>
-      <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">
-        Averaging a mixed history (e.g., Indie + Hip-Hop + Jazz) into one centroid gives muddy tracks. Paste 6+ songs below (one per line, <code>Artist - Title</code>) or load the mixed sample. VibeEngine clusters them in 64-dim Two-Tower space into separate coherent mixes.
-      </p>
-      <textarea id="mixPaste" rows="7" placeholder="Radiohead - Weird Fishes&#10;Tame Impala - Let It Happen&#10;Kendrick Lamar - Money Trees&#10;MF DOOM - Rapp Snitch Knishes&#10;Miles Davis - So What&#10;Sade - Smooth Operator"></textarea>
-      <div class="btn-row">
-        <button id="runMixBtn" class="btn">Cluster &amp; Build Daily Mixes</button>
-        <button id="loadSampleMixBtn" class="btn sec">Load 12-Song Multi-Genre Sample</button>
+    <section class="block" aria-labelledby="bH">
+      <h2 id="bH">Tune itself from your likes</h2>
+      <p class="hint">Like, skip or finish a preview and this contextual bandit (LinTS) learns which setting suits you. It stays on this device.</p>
+      <div id="banditArms"></div>
+      <dl id="banditStats" class="stats"></dl>
+      <div class="field-row">
+        <button class="btn" type="button" data-act="bandit-pick">Let bandit pick θ</button>
+        <button class="btn quiet" type="button" data-act="bandit-export">Export log</button>
+        <button class="btn quiet" type="button" data-act="bandit-reset" id="banditReset">Reset</button>
       </div>
-      <div id="mixStatus" style="font-size:12px;color:var(--muted);margin-top:8px"></div>
-    </div>
-    <div id="mixGrid" class="mix-grid"></div>
-  </section>
+    </section>
 
-  <!-- TAB 3: BANDIT DJ -->
-  <section id="tab-bandit" class="hidden">
-    <div class="card">
-      <h3 style="margin:0 0 6px;font-size:15px">LinTS Contextual Bandit (BaRT-style Online Policy)</h3>
-      <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">
-        Linear Thompson Sampling with forgetting (<code>g = 0.995</code>) runs directly in your browser and persists in <code>localStorage</code>. Rate tracks while auditioning previews (Like +1.0, Good +0.6, Skip -0.5) to adapt the Discovery Knob θ automatically.
-      </p>
-      <div id="banditArms" class="bandit-arms"></div>
-      <div class="btn-row">
-        <button id="banditSampleBtn" class="btn">Sample Arm &amp; Refresh Radio</button>
-        <button id="banditExportBtn" class="btn sec">Download Propensity Log (.jsonl)</button>
-        <button id="banditResetBtn" class="btn danger">Reset Bandit State</button>
-      </div>
-      <div id="banditLogSummary" style="font-size:12px;color:var(--muted);margin-top:10px"></div>
-    </div>
+    <details class="block howto about">
+      <summary><h2>Benchmarks and how it works</h2><svg class="ic"><use href="#i-chev"/></svg></summary>
+      <div id="aboutBody"></div>
+    </details>
   </section>
+</main>
 
-  <!-- TAB 4: ABOUT & BENCHMARKS -->
-  <section id="tab-about" class="hidden">
-    <div class="card">
-      <h3 style="margin:0 0 8px;font-size:15px">How VibeEngine Works Without Spotify</h3>
-      <p style="font-size:13px;color:var(--muted);line-height:1.6">
-        VibeEngine was trained with <strong>0% Spotify data and 0% Spotify API calls</strong> on 10,642 public CC0 Deezer playlists (30,000 tracks, 8,995 artists, 791,462 interactions) by <strong>Gemini Neon (High)</strong> and <strong>Claude Opus 5.6 (High)</strong>.
-      </p>
-      <ul style="font-size:13px;color:var(--muted);line-height:1.65;padding-left:18px">
-        <li><strong>Stage 1 (Distilled Hybrid Graph):</strong> Combines Neon's closed-form <code>EASE^R</code>, <code>RP3beta</code>, and <code>ItemKNN-BM25</code> with Claude 5.6's M4-trained <code>SASRec</code> (half-shuffled + SVD-init) and <code>Two-Tower</code> embeddings into a compact 30k × 48 neighbor graph + 64-dim <code>int8</code> embeddings (~4.5 MB gzipped).</li>
-        <li><strong>Stage 3 (In-Browser Spotify Slate Policy):</strong> Runs Discovery Knob popularity debiasing (<code>gamma_max = 0.9</code>), hard artist/album/gap-capped MMR (stopping YouTube Music's 22–26% seed-artist repetition), K-Means++ Daily Mix clustering, and LinTS Thompson Sampling directly in your browser.</li>
-        <li><strong>Locked Test Results (922 unseen playlists):</strong> Full Neon+Claude LambdaMART reached <code>0.3304</code> Seed-1 NDCG@10 (<code>+7.67%</code> over EASE^R, p&lt;0.05) and <code>0.1585</code> Zero-Shot on 1,000 real Spotify MPD playlists (<code>+12.94%</code> over EASE^R).</li>
-        <li><strong>Live YouTube Music Audit (24 identical seeds):</strong> Cut seed-artist share in top 30 from <code>22.2%</code> → <code>6.5%</code>, max same artist from <code>6.67</code> → <code>2.00</code>, repeat-call staleness from <code>96.7%</code> → <code>77.3%</code>, and raised novelty from <code>13.56</code> → <code>14.00</code> bits while matching human-curated MAEST acoustic coherence (<code>0.699</code> vs IQR <code>0.679–0.747</code>).</li>
-      </ul>
-      <div id="distillBench" style="font-size:12px;color:var(--accent);margin-top:8px"></div>
+<!-- Player + navigation -->
+<div class="dock">
+  <div id="player" class="player" hidden>
+    <div class="player-bar" aria-hidden="true"><i id="pBar"></i></div>
+    <div class="player-main">
+      <div id="pArt" class="art"></div>
+      <div class="player-text" aria-live="polite"><b id="pTitle"></b><span id="pArtist"></span></div>
+      <button class="icon-btn" id="pLike" type="button" data-act="like" aria-label="Like" aria-pressed="false"><svg class="ic"><use href="#i-heart"/></svg></button>
+      <button class="icon-btn solid" id="pToggle" type="button" data-act="toggle" aria-label="Play"><svg class="ic"><use href="#i-play"/></svg></button>
+      <button class="icon-btn" type="button" data-act="skip" aria-label="Skip"><svg class="ic"><use href="#i-skip"/></svg></button>
     </div>
-  </section>
+    <div class="player-foot">
+      <span id="pState" class="num"></span>
+      <a id="pYtm" target="_blank" rel="noopener">Full song in YT Music<svg class="ic"><use href="#i-out"/></svg></a>
+    </div>
+  </div>
+  <nav aria-label="Main">
+    <a href="#radio" data-tab="radio"><svg class="ic"><use href="#i-radio"/></svg>Radio</a>
+    <a href="#mixes" data-tab="mixes"><svg class="ic"><use href="#i-mixes"/></svg>Mixes</a>
+    <a href="#sync" data-tab="sync"><svg class="ic"><use href="#i-sync"/></svg>Sync</a>
+    <a href="#tune" data-tab="tune"><svg class="ic"><use href="#i-tune"/></svg>Tune</a>
+  </nav>
 </div>
 
-<script src="app.js"></script>
+<dialog id="sheet" class="sheet" aria-labelledby="sheetTitle"><div id="sheetBody"></div></dialog>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<audio id="audio" preload="auto" playsinline></audio>
+
+<noscript><p style="padding:24px">VibeEngine runs entirely in your browser and needs JavaScript turned on.</p></noscript>
+<script src="app.js?v=3"></script>
 </body>
 </html>

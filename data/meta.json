@@ -1,6 +1,6 @@
 {
-  "n_items": 30000,
-  "n_artists": 8995,
+  "n_items": 33152,
+  "n_artists": 9937,
   "top_k_neighbors": 48,
   "emb_dim": 64,
   "emb_scale": 0.7938432097434998,
@@ -47,5 +47,20 @@
     "TailRatio@50": 0.45364,
     "CatalogCoverage@50": 0.5053,
     "n_playlists": 922
-  }
+  },
+  "n_global": 30000,
+  "n_hindi": 2391,
+  "n_marathi": 761,
+  "n_regional_playlists": 586,
+  "catalog_schema": [
+    "artist",
+    "title",
+    "album",
+    "artist_idx",
+    "train_count",
+    "nov_x100",
+    "tags",
+    "lang",
+    "yt_vid"
+  ]
 }

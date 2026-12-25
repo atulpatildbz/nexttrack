@@ -322,3 +322,31 @@ You wanted to use VibeEngine from any device without your Mac. We distilled the 
 - **Bandit DJ (LinTS):** A real Linear Thompson Sampling bandit runs in JavaScript and saves state in `localStorage`.
 - **Playback:** Tap `▶ 30s` to play a live 30-second audio preview via the Apple iTunes CORS API, or tap `YTM ↗` to open the full track directly in YouTube Music.
 - **Live URL:** `https://atulpatildbz.github.io/vibe-engine/`
+
+---
+
+## 13. Phase 11: Hindi and Marathi Catalog + Phone-First UI Redesign (Claude Opus 5.6 High)
+
+You asked for two upgrades: add missing Hindi and Marathi songs, and redesign the web app for phone use with Claude Opus 5.6 (High).
+
+### How we added Hindi and Marathi songs
+
+1. The CC0 Deezer dataset had almost zero Hindi or Marathi songs because Deezer does not serve India.
+2. We wrote `src/ingest_hindi_marathi.py` to collect **596 human-curated Hindi and Marathi community playlists** across 36 mood, era, and artist queries (zero Spotify data and zero YouTube Music radio calls).
+3. We filtered out upload dates that appeared as artist names (`0` date-artists remain) and used strict playlist-vote rules so Bollywood party songs do not leak into the Marathi filter (`>= 65%` Marathi playlist share required).
+4. We trained exact `EASE^R`, `RP3beta`, `ItemKNN-BM25`, and 64-dim `BM25-SVD` on the Hindi and Marathi playlist graph.
+5. We merged **3,152 new songs** (`2,391` Hindi and `761` Marathi, each with a direct YouTube Music `videoId`) with the 30,000 Global songs. The unified browser catalog now holds **33,152 songs** (`10.34 MB` uncompressed).
+
+### Phone-first UI redesign by Claude Opus 5.6 (High)
+
+Claude Opus 5.6 (High) rebuilt `web/index.html`, `web/style.css`, and `web/app.js` for one-handed phone use and tested it at 360 px, 390 px, and desktop widths with zero JavaScript errors or horizontal scroll:
+
+- **Radio tuner design:** Warm dark charcoal surfaces with an amber radio tuner dial. The needle shows the Discovery Knob (`theta`), and each tick mark shows a recommended song placed by rarity.
+- **Scene pills and spelling-tolerant search:** Switch between `All`, `Global`, `Hindi`, and `Marathi` in one tap. Search handles spelling variants (for example, `zhingat` finds `Zingaat`).
+- **Fixed bottom nav and sticky mini-player:** Four phone tabs (`Radio`, `Mixes`, `Sync`, `Tune`) plus a sticky bottom preview bar with Like, Play/Pause, Skip, auto-advance, next-track prefetch, and direct `Full song in YT Music` links.
+- **Phone-friendly history sync and new songs:**
+  - **ListenBrainz Sync:** Enter your username to pull recent plays (works with Pano Scrobbler on Android).
+  - **Google Takeout Import:** Pick `watch-history.json` from your phone files; parsed locally in the browser.
+  - **Paste / Share:** Paste song titles or YouTube links straight from your clipboard.
+  - **Live iTunes cold-start:** Search songs released today that are not in the 33k catalog; the app matches by artist or genre via Apple iTunes CORS.
+- **Scoring fixes:** Prevents noisy cross-scene cosine mixing between the Global and Hindi/Marathi embedding spaces, splits Daily Mixes by scene before clustering, merges artist spelling variants in caps (`Ajay-Atul` / `Ajay Gogavale`, `A.R.` / `A. R. Rahman`), and tags manual `theta` choices separately in the bandit propensity log.

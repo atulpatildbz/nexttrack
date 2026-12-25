@@ -1,131 +1,154 @@
 /**
- * VibeEngine Browser Runtime (100% Static, Zero Backend, Zero Spotify)
- * Runs the distilled Neon High + Claude 5.6 High 30,000-track hybrid recommender,
- * Stage 3 Discovery Knob + Artist/Album/Gap-capped MMR, K-Means++ Daily Mixes,
- * LinTS Contextual Bandit (localStorage), and live 30s iTunes CORS audio previews.
+ * VibeEngine browser runtime. Static files only: no backend, no build step.
+ *
+ *  1. Utilities + storage          5. Matching (search, history, cold start)
+ *  2. LinTS contextual bandit      6. Playback (iTunes 30 s previews)
+ *  3. Model loading + indexes      7. Rendering
+ *  4. Recommender + clustering     8. Import, events, boot
+ *
+ * Embedding spaces: rows below meta.n_global carry Two-Tower vectors, rows above it
+ * carry vectors fitted separately on Hindi/Marathi playlists. A cosine across the two
+ * is meaningless, so nothing here compares vectors from different spaces. Crossing
+ * scenes goes through shared artists or shared moods instead (see planAnchors).
  */
+"use strict";
 
-const STATE = {
-  ready: false,
-  meta: null,
-  catalog: [],      // [artist, title, album, artist_idx, train_count, nov_x100, tags]
-  searchKeys: [],   // lowercase normalized search strings
-  nbrIdx: null,     // Uint16Array (N * K)
-  nbrW: null,       // Uint8Array (N * K)
-  emb: null,        // Int8Array (N * D)
-  embNorms: null,   // Float32Array (N)
-  logPop: null,     // Float32Array (N)
-  seeds: [],        // selected track indices
-  queue: [],        // current radio track indices
-  playingIdx: -1,
-  playStartMs: 0,
-  lastArm: 1,
-  lastProp: 0.33,
-  previewCache: new Map(),
-};
+/* ------------------------------------------------------------------ 1. Utilities */
 
-const PRESETS = [
-  ["Radiohead", "Weird Fishes"],
-  ["Kendrick Lamar", "Money Trees"],
-  ["Daft Punk", "Instant Crush"],
-  ["Miles Davis", "So What"],
-  ["Fred again..", "Delilah"],
-  ["Tame Impala", "Let It Happen"],
-  ["Nujabes", "Feather"],
-  ["Bad Bunny", "Tití Me Preguntó"],
-];
-
-const SAMPLE_MIX = [
-  "Radiohead - Weird Fishes",
-  "Tame Impala - Let It Happen",
-  "Beach House - Space Song",
-  "Mazzy Star - Fade Into You",
-  "Kendrick Lamar - Money Trees",
-  "MF DOOM - Rapp Snitch Knishes",
-  "Frank Ocean - Nights",
-  "Nujabes - Feather",
-  "Miles Davis - So What",
-  "Sade - Smooth Operator",
-  "Dave Brubeck - Take Five",
-  "Erykah Badu - Didn't Cha Know",
-];
-
-// --- Utility ---
-function normStr(s) {
-  return String(s || "")
-    .toLowerCase()
-    .replace(/\s*[\(\[].*?[\)\]]/g, "")
-    .replace(/\b(feat\.?|ft\.?|featuring)\b.*$/g, "")
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+const $ = (id) => document.getElementById(id);
+const icon = (name) => `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const plural = (n, one, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function escapeHtml(s) {
-  return String(s || "").replace(/[&<>"']/g, c => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[c]);
 }
 
-// --- LinTS Contextual Bandit (exact Stage 3 port, d=6, g=0.995) ---
+/** Lowercase, fold Latin accents, drop punctuation. Keeps Devanagari and other scripts. */
+function fold(s) {
+  return String(s ?? "")
+    .normalize("NFKD").replace(/[̀-ͯ]/g, "").normalize("NFC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
+    .trim();
+}
+
+/** Canonical text key: fold() without bracketed suffixes or featured artists. */
+function normStr(s) {
+  const raw = String(s ?? "");
+  const cut = raw
+    .replace(/\s*[([{].*?[)\]}]/g, " ")
+    .replace(/\s(feat\.?|ft\.?|featuring)\s.*$/i, "");
+  return fold(cut) || fold(raw);
+}
+
+/** Loose sound key so romanised spellings meet: "yaad lagla" = "yad lagla", "jhingat" = "zingaat". */
+function soundKey(s) {
+  return s
+    .replace(/aa/g, "a").replace(/ee/g, "i").replace(/oo|ou/g, "u")
+    .replace(/w/g, "v").replace(/ph/g, "f").replace(/z/g, "j").replace(/y\b/g, "i")
+    .replace(/([bcdgjkpst])h/g, "$1")
+    .replace(/(.)\1+/g, "$1");
+}
+
+/** Spelling variants of one act, so the per-artist cap treats them as one artist. */
+const ARTIST_ALIAS = {
+  ajaygogavale: "ajayatul", ajaygogavle: "ajayatul", atulgogavale: "ajayatul", ajayatulgogavale: "ajayatul",
+  avdhootgupte: "avadhootgupte", avdhutgupte: "avadhootgupte", avadhutgupte: "avadhootgupte",
+  pritamchakraborty: "pritam", mohdrafi: "mohammedrafi", mohdrafihitsongs: "mohammedrafi", mohammadrafi: "mohammedrafi",
+  latamangeshkarhitsongs: "latamangeshkar", vishalandsheykhar: "vishalshekhar", vishalandshekhar: "vishalshekhar",
+};
+function artistKey(name) {
+  const k = normStr(name).replace(/ /g, "");
+  return ARTIST_ALIAS[k] || k;
+}
+
+/** Small seeded PRNG so a list only changes when it is asked to. */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hashStr(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+const today = () => new Date().toDateString();
+
+/** localStorage that never throws (private mode, full quota). */
+const store = {
+  get(k, fallback = null) {
+    try { const v = localStorage.getItem(k); return v === null ? fallback : JSON.parse(v); } catch { return fallback; }
+  },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
+  raw(k) { try { return localStorage.getItem(k) || ""; } catch { return ""; } },
+  setRaw(k, v) { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
+  del(k) { try { localStorage.removeItem(k); } catch { /* storage unavailable */ } },
+};
+
+async function fetchJson(url, ms = 9000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) { const e = new Error(`HTTP ${r.status}`); e.status = r.status; throw e; }
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+
+/* ------------------------------------------------------------------ 2. LinTS bandit (d=6, g=0.995) */
+
 const BANDIT_KEY = "vibeengine_lints_v1";
 const BANDIT_LOG_KEY = "vibeengine_lints_log_v1";
+const BANDIT_LOG_MAX = 400000; // characters; oldest lines are dropped first
 const ARMS = [
-  { id: 0, name: "Familiar", theta: 0.10, desc: "Comfort zone & close hits" },
-  { id: 1, name: "Balanced", theta: 0.45, desc: "Spotify Discover Weekly vibe" },
-  { id: 2, name: "Deep Cuts", theta: 0.85, desc: "High-novelty exploration" },
+  { id: 0, name: "Familiar", theta: 0.10 },
+  { id: 1, name: "Balanced", theta: 0.45 },
+  { id: 2, name: "Deep cuts", theta: 0.85 },
 ];
 
 class LinTSBrowser {
   constructor(d = 6, sigma2 = 0.25, prior = 1.0, g = 0.995) {
-    this.d = d;
-    this.s2 = sigma2;
-    this.prior = prior;
-    this.g = g;
-    this.recentSkipRate = 0.0;
-    this.nEvents = 0;
+    this.d = d; this.s2 = sigma2; this.prior = prior; this.g = g;
     this.load();
   }
 
   reset() {
     const d = this.d;
     this.A = Array.from({ length: d }, (_, i) =>
-      Array.from({ length: d }, (_, j) => (i === j ? 1 / this.prior : 0))
-    );
+      Array.from({ length: d }, (_, j) => (i === j ? 1 / this.prior : 0)));
     this.b = new Array(d).fill(0);
-    this.recentSkipRate = 0.0;
+    this.recentSkipRate = 0;
     this.nEvents = 0;
-    localStorage.removeItem(BANDIT_KEY);
-    localStorage.removeItem(BANDIT_LOG_KEY);
+    store.del(BANDIT_LOG_KEY);
     this.save();
   }
 
   load() {
-    try {
-      const raw = localStorage.getItem(BANDIT_KEY);
-      if (raw) {
-        const s = JSON.parse(raw);
-        if (s.A && s.b && s.b.length === this.d) {
-          this.A = s.A;
-          this.b = s.b;
-          this.recentSkipRate = s.recentSkipRate || 0;
-          this.nEvents = s.nEvents || 0;
-          return;
-        }
-      }
-    } catch {}
+    const s = store.get(BANDIT_KEY);
+    if (s && Array.isArray(s.A) && s.A.length === this.d && Array.isArray(s.b) && s.b.length === this.d) {
+      this.A = s.A; this.b = s.b;
+      this.recentSkipRate = s.recentSkipRate || 0;
+      this.nEvents = s.nEvents || 0;
+      return;
+    }
     this.reset();
   }
 
   save() {
-    localStorage.setItem(BANDIT_KEY, JSON.stringify({
-      A: this.A, b: this.b, recentSkipRate: this.recentSkipRate, nEvents: this.nEvents
-    }));
+    store.set(BANDIT_KEY, { A: this.A, b: this.b, recentSkipRate: this.recentSkipRate, nEvents: this.nEvents });
   }
 
   armFeatures(armIdx) {
-    const th = ARMS[armIdx].theta;
-    const sk = this.recentSkipRate;
+    const th = ARMS[armIdx].theta, sk = this.recentSkipRate;
     return [1.0, th, th * th, sk, th * sk, armIdx === 1 ? 1.0 : 0.0];
   }
 
@@ -163,766 +186,1653 @@ class LinTSBrowser {
     return x;
   }
 
-  randn() {
-    let u = 0, v = 0;
-    while (u === 0) u = Math.random();
-    while (v === 0) v = Math.random();
-    return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
-  }
-
   meanWeights() {
     const L = this.cholesky(this.A);
     return this.solveUpperT(L, this.solveLower(L, this.b));
   }
 
-  sampleWeights(L) {
-    const mu = this.solveUpperT(L, this.solveLower(L, this.b));
-    const z = Array.from({ length: this.d }, () => this.randn());
-    const eps = this.solveUpperT(L, z);
+  sampleWeights(L, mu) {
+    const eps = this.solveUpperT(L, Array.from({ length: this.d }, () => gauss(Math.random)));
     return mu.map((m, i) => m + eps[i]);
   }
 
   choose(mc = 150) {
     const L = this.cholesky(this.A);
+    const mu = this.solveUpperT(L, this.solveLower(L, this.b));
     const Phis = ARMS.map((_, i) => this.armFeatures(i));
-    const score = (w) => Phis.map(p => p.reduce((acc, v, j) => acc + v * w[j], 0));
-    const argmax = (arr) => arr.reduce((best, v, i) => (v > arr[best] ? i : best), 0);
-
-    const chosen = argmax(score(this.sampleWeights(L)));
+    const best = () => {
+      const w = this.sampleWeights(L, mu);
+      const s = Phis.map((p) => p.reduce((acc, v, j) => acc + v * w[j], 0));
+      return s.indexOf(Math.max(...s));
+    };
+    const chosen = best();
     const wins = new Array(ARMS.length).fill(0);
-    for (let t = 0; t < mc; t++) wins[argmax(score(this.sampleWeights(L)))]++;
-    const prop = (wins[chosen] + 1) / (mc + ARMS.length);
-    return { arm: chosen, propensity: prop, winProbs: wins.map(w => w / mc) };
+    for (let t = 0; t < mc; t++) wins[best()]++;
+    return { arm: chosen, propensity: (wins[chosen] + 1) / (mc + ARMS.length) };
   }
 
-  update(armIdx, reward, propensity, trackMeta) {
+  update(armIdx, reward, propensity, policy, track) {
     const phi = this.armFeatures(armIdx);
-    const d = this.d;
-    for (let i = 0; i < d; i++) {
-      for (let j = 0; j < d; j++) {
+    for (let i = 0; i < this.d; i++) {
+      for (let j = 0; j < this.d; j++) {
         const a0 = i === j ? 1 / this.prior : 0;
         this.A[i][j] = this.g * this.A[i][j] + (1 - this.g) * a0 + (phi[i] * phi[j]) / this.s2;
       }
       this.b[i] = this.g * this.b[i] + (phi[i] * reward) / this.s2;
     }
     this.nEvents++;
-    this.recentSkipRate = 0.8 * this.recentSkipRate + (reward < 0 ? 0.2 : 0.0);
+    this.recentSkipRate = 0.8 * this.recentSkipRate + (reward < 0 ? 0.2 : 0);
     this.save();
 
-    // Append propensity log for SNIPS offline policy evaluation
-    const rec = {
-      ts: new Date().toISOString(),
-      arm: armIdx,
-      theta: ARMS[armIdx].theta,
-      propensity: Number(propensity.toFixed(4)),
-      reward,
-      skip_rate: Number(this.recentSkipRate.toFixed(3)),
-      track: trackMeta,
-    };
-    const prev = localStorage.getItem(BANDIT_LOG_KEY) || "";
-    localStorage.setItem(BANDIT_LOG_KEY, prev + JSON.stringify(rec) + "\n");
+    // Propensity log for SNIPS off-policy evaluation. policy "manual" = the listener set θ
+    // by hand, so those rows have propensity 1 and must be left out of SNIPS.
+    let log = store.raw(BANDIT_LOG_KEY) + JSON.stringify({
+      ts: new Date().toISOString(), arm: armIdx, theta: ARMS[armIdx].theta,
+      propensity: Number(propensity.toFixed(4)), policy, reward,
+      skip_rate: Number(this.recentSkipRate.toFixed(3)), track,
+    }) + "\n";
+    if (log.length > BANDIT_LOG_MAX) log = log.slice(log.indexOf("\n", log.length - BANDIT_LOG_MAX) + 1);
+    store.setRaw(BANDIT_LOG_KEY, log);
   }
 }
+
+/** Box-Muller standard normal. */
+function gauss(rng) {
+  let u = 0;
+  while (u === 0) u = rng();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * rng());
+}
+const nearestArm = (theta) => ARMS.reduce((b, a) => (Math.abs(a.theta - theta) < Math.abs(ARMS[b].theta - theta) ? a.id : b), 0);
 
 const bandit = new LinTSBrowser();
 
-// --- Model Loading ---
+/* ------------------------------------------------------------------ 3. State, loading, indexes */
+
+const SCENES = [
+  { id: -1, name: "All" }, { id: 0, name: "Global" }, { id: 1, name: "Hindi" }, { id: 2, name: "Marathi" },
+];
+const sceneName = (id) => SCENES.find((s) => s.id === id)?.name || "All";
+
+const SETTINGS_KEY = "vibeengine_settings_v2";
+const SEEDS_KEY = "vibeengine_seeds_v2";
+const HISTORY_KEY = "vibeengine_history_v1";
+const LB_USER_KEY = "vibeengine_lb_user";
+const FRESH_NOISE = 0.15;
+
+const STATE = {
+  ready: false, meta: null, catalog: [], N: 0, nGlobal: 0,
+  nbrIdx: null, nbrW: null, emb: null, embNorms: null, logPop: null,
+  searchKeys: [], titleKeys: [], soundKeys: null, canon: null, moods: [],
+  byArtist: new Map(), byTitle: new Map(), byVid: new Map(), byKey: new Map(), moodIdf: new Map(),
+  langCount: [0, 0, 0],
+  seeds: [],            // {t:"track", i} | {t:"cold", artist, title, art, anchors:[i], how, label}
+  mode: "seeds",        // "seeds" | "weekly"
+  noiseSeed: (Math.random() * 1e9) | 0,
+  radio: null,          // {items, plan}
+  settings: { theta: 0.45, cap: 2, fresh: true, scene: -1, blend: false, ...store.get(SETTINGS_KEY, {}) },
+  policy: null,         // {arm, prop, by}
+  history: { lb: [], takeout: [], paste: [], likes: [], ...store.get(HISTORY_KEY, {}) }, // source -> [[songKey, plays]]
+  mixes: null, openMix: 0,
+};
+STATE.policy = { arm: nearestArm(STATE.settings.theta), prop: 1, by: "manual" };
+
+/** Playable lists by id, so rows, skip and auto-advance share one source of truth. */
+const LISTS = new Map();
+
+const saveSettings = () => store.set(SETTINGS_KEY, STATE.settings);
+const T = (i) => STATE.catalog[i];
+const langOf = (i) => T(i)[7] || 0;
+const vidOf = (i) => (/^[\w-]{11}$/.test(T(i)[8] || "") ? T(i)[8] : "");
+const spaceOf = (i) => (i < STATE.nGlobal ? 0 : 1);
+const sceneSpace = (scene) => (scene < 0 ? -1 : scene === 0 ? 0 : 1);
+const songKey = (i) => `${artistKey(T(i)[0])}|${STATE.titleKeys[i]}`;
+const ytmUrl = (i) => (vidOf(i)
+  ? `https://music.youtube.com/watch?v=${vidOf(i)}`
+  : `https://music.youtube.com/search?q=${encodeURIComponent(`${T(i)[0]} ${T(i)[1]}`)}`);
+const songText = (i) => `${T(i)[0]} - ${T(i)[1]}`;
+
+/** Catalog tags -> listener-facing moods. Tags outside this list (names, noise) are ignored. */
+const MOODS = {
+  Romantic: "romantic love romance", Sad: "sad melancholy heartbreak breakup emotional touching",
+  Chill: "chill lofi lounge coffee relax", Party: "party dance club", Workout: "workout running energy gym",
+  Upbeat: "upbeat happy", "Late night": "night driving evening drive", Nostalgic: "nostalgic nostalgia nostalgie old classic retro golden",
+  "60s": "60s", "70s": "70s", "80s": "80s", "90s": "90s", "2000s": "2000s", "2010s": "2010s",
+  Indie: "indie shoegaze alternative", Acoustic: "acoustic unplugged singer songwriter", "Hip-hop": "rap hip hop drill trap boom bap",
+  Sufi: "sufi qawwali", Ghazal: "ghazal ghazals", Devotional: "devotional abhang vitthal bhakti ganesh", Folk: "folk lavani natyageet",
+  Monsoon: "monsoon rain paus", Rock: "rock", Metal: "metal thrash death", Jazz: "jazz bossa nova", "Soul and R&B": "soul rnb",
+  Electronic: "house techno trance dubstep electronic drum", Pop: "pop", Latin: "latin salsa cumbia reggaeton spanish mexican",
+  Reggae: "reggae ska", Afrobeats: "afrobeats african afro", "K-pop": "kpop korean korea", Country: "country bluegrass americana",
+  Blues: "blues", Funk: "funk", Punk: "punk hardcore", Bollywood: "bollywood film", French: "french musique",
+  "Synth-pop": "synthpop wave", Brazilian: "brazilian", Classical: "classical piano",
+};
+const TAG_TO_MOOD = new Map(Object.entries(MOODS).flatMap(([m, tags]) => tags.split(" ").map((t) => [t, m])));
+
 async function loadModel() {
-  const fill = document.getElementById("loaderFill");
-  const txt = document.getElementById("loaderText");
-  const pill = document.getElementById("loadStatus");
+  const bar = document.querySelector("#loadBar i");
+  let done = 0;
+  const step = (p) => p.then((v) => { bar.style.transform = `scaleX(${(++done / 6).toFixed(2)})`; return v; });
+  const need = async (url, opts) => {
+    const r = await fetch(url, opts);
+    if (!r.ok) throw new Error(`${url.split("?")[0]} returned ${r.status}`);
+    return r;
+  };
 
+  $("status").textContent = "Loading songs";
+  $("loadBar").classList.remove("done");
   try {
-    txt.textContent = "1/4 Loading model metadata & 30,000-track catalog...";
-    fill.style.width = "20%";
-    const [metaRes, catRes] = await Promise.all([
-      fetch("data/meta.json"),
-      fetch("data/catalog.json"),
+    const meta = await step(need("data/meta.json", { cache: "no-cache" }).then((r) => r.json()));
+    // Version the big files by catalog shape so a deploy never mixes old and new ones.
+    const v = `?v=${[meta.n_items, meta.n_hindi || 0, meta.n_marathi || 0].join("-")}`;
+    const bin = (name) => step(need(`data/${name}${v}`).then((r) => r.arrayBuffer()));
+    const [catalog, idxB, wB, embB] = await Promise.all([
+      step(need(`data/catalog.json${v}`).then((r) => r.json())),
+      bin("neighbors_idx.bin"), bin("neighbors_w.bin"), bin("emb_int8.bin"),
     ]);
-    STATE.meta = await metaRes.json();
-    STATE.catalog = await catRes.json();
-
-    txt.textContent = "2/4 Loading distilled Neon + Claude hybrid neighbor graph...";
-    fill.style.width = "55%";
-    const [idxRes, wRes, embRes] = await Promise.all([
-      fetch("data/neighbors_idx.bin"),
-      fetch("data/neighbors_w.bin"),
-      fetch("data/emb_int8.bin"),
-    ]);
-    STATE.nbrIdx = new Uint16Array(await idxRes.arrayBuffer());
-    STATE.nbrW = new Uint8Array(await wRes.arrayBuffer());
-    STATE.emb = new Int8Array(await embRes.arrayBuffer());
-
-    txt.textContent = "3/4 Indexing 30,000 tracks & precomputing embedding norms...";
-    fill.style.width = "85%";
-    const N = STATE.meta.n_items;
-    const D = STATE.meta.emb_dim;
-    STATE.searchKeys = new Array(N);
-    STATE.logPop = new Float32Array(N);
-    STATE.embNorms = new Float32Array(N);
-
-    for (let i = 0; i < N; i++) {
-      const tr = STATE.catalog[i];
-      STATE.searchKeys[i] = normStr(tr[0] + " " + tr[1]);
-      STATE.logPop[i] = Math.log1p(tr[4]);
-      let s = 0;
-      const off = i * D;
-      for (let d = 0; d < D; d++) {
-        const v = STATE.emb[off + d];
-        s += v * v;
-      }
-      STATE.embNorms[i] = Math.sqrt(Math.max(s, 1e-6));
+    const N = meta.n_items, K = meta.top_k_neighbors, D = meta.emb_dim;
+    if (catalog.length !== N || idxB.byteLength !== N * K * 2 || wB.byteLength !== N * K || embB.byteLength !== N * D) {
+      throw new Error("the song files do not match each other");
     }
-
+    Object.assign(STATE, {
+      meta, catalog, N, nGlobal: meta.n_global ?? N,
+      nbrIdx: new Uint16Array(idxB), nbrW: new Uint8Array(wB), emb: new Int8Array(embB),
+    });
+    buildIndexes();
+    bar.style.transform = "scaleX(1)";
     STATE.ready = true;
-    fill.style.width = "100%";
-    document.getElementById("loaderCard").classList.add("hidden");
-    pill.textContent = `Ready • ${N.toLocaleString()} tracks (0% Spotify)`;
-    pill.classList.add("ready");
-
-    if (STATE.meta.distilled_test_seed5) {
-      document.getElementById("distillBench").textContent =
-        `Distilled browser model verified on 922 untouched test playlists: Seed-1 NDCG@10 = ${STATE.meta.distilled_test_seed1.NDCG_10 || STATE.meta.distilled_test_seed1["NDCG@10"]}, Seed-5 NDCG@10 = ${STATE.meta.distilled_test_seed5["NDCG@10"]}`;
-    }
-
-    renderPresets();
-    renderBanditPanel();
-
-    // Auto-seed Radiohead - Weird Fishes on first load so user sees instant results!
-    const initIdx = resolveQuery("Radiohead - Weird Fishes");
-    if (initIdx !== null) {
-      addSeed(initIdx);
-      runRadio();
-    }
+    $("loadBar").classList.add("done");
+    $("status").textContent = `${N.toLocaleString()} songs`;
+    onReady();
   } catch (err) {
-    txt.textContent = "Failed to load model data: " + err.message;
-    pill.textContent = "Load error";
+    console.error(err);
+    $("status").textContent = "Not loaded";
+    $("radioBody").innerHTML = `<div class="start"><h1>The songs did not load</h1>
+      <p class="lead">Check your connection and try again. Details: ${escapeHtml(err.message)}.</p>
+      <div class="field-row"><button class="btn" data-act="reload">Try again</button></div></div>`;
   }
 }
 
-// --- Core Browser Inference Engine ---
+function buildIndexes() {
+  const { N, catalog, emb } = STATE, D = STATE.meta.emb_dim;
+  STATE.searchKeys = new Array(N);
+  STATE.titleKeys = new Array(N);
+  STATE.moods = new Array(N);
+  STATE.canon = new Int32Array(N);
+  STATE.logPop = new Float32Array(N);
+  STATE.embNorms = new Float32Array(N);
+  STATE.langCount = [0, 0, 0];
+  const canonIds = new Map();
+  const push = (map, k, i) => { const a = map.get(k); if (a) a.push(i); else map.set(k, [i]); };
+
+  for (let i = 0; i < N; i++) {
+    const tr = catalog[i];
+    STATE.titleKeys[i] = normStr(tr[1]);
+    STATE.searchKeys[i] = ` ${normStr(tr[0])} ${STATE.titleKeys[i]}`;
+    const ak = artistKey(tr[0]);
+    if (!canonIds.has(ak)) canonIds.set(ak, canonIds.size);
+    STATE.canon[i] = canonIds.get(ak);
+    push(STATE.byArtist, ak, i);
+    push(STATE.byTitle, STATE.titleKeys[i], i);
+    const key = `${ak}|${STATE.titleKeys[i]}`;
+    if (!STATE.byKey.has(key)) STATE.byKey.set(key, i);
+    if (vidOf(i)) STATE.byVid.set(vidOf(i), i);
+    STATE.langCount[langOf(i)]++;
+    STATE.logPop[i] = Math.log1p(tr[4]);
+
+    const moods = new Set();
+    for (const t of (tr[6] || "").split(" ")) { const m = TAG_TO_MOOD.get(t); if (m) moods.add(m); }
+    STATE.moods[i] = [...moods];
+    for (const m of moods) STATE.moodIdf.set(m, (STATE.moodIdf.get(m) || 0) + 1);
+
+    let s = 0;
+    for (let d = 0, o = i * D; d < D; d++) s += emb[o + d] * emb[o + d];
+    STATE.embNorms[i] = Math.sqrt(Math.max(s, 1e-6));
+  }
+  for (const [m, n] of STATE.moodIdf) STATE.moodIdf.set(m, Math.log(N / n));
+  for (const list of STATE.byArtist.values()) list.sort((a, b) => catalog[b][4] - catalog[a][4]);
+}
+
+/* ------------------------------------------------------------------ 4. Recommender */
+
 function embCosine(i, j) {
-  const D = STATE.meta.emb_dim;
-  const oi = i * D, oj = j * D;
+  if (spaceOf(i) !== spaceOf(j)) return 0;
+  const D = STATE.meta.emb_dim, E = STATE.emb, oi = i * D, oj = j * D;
   let dot = 0;
-  for (let d = 0; d < D; d++) dot += STATE.emb[oi + d] * STATE.emb[oj + d];
+  for (let d = 0; d < D; d++) dot += E[oi + d] * E[oj + d];
   return dot / (STATE.embNorms[i] * STATE.embNorms[j]);
 }
 
-function recommendTracks(seedIndices, opts = {}) {
+/**
+ * Distilled neighbour graph + dense cosine -> Discovery Knob -> artist/album/gap-capped MMR.
+ * anchors: [{i, w, keep}]  w = weight, keep = the anchor itself may be recommended.
+ */
+function recommendTracks(anchors, opts = {}) {
   const {
-    k = 25,
-    theta = 0.45,
-    capArtist = 2,
-    capAlbum = 1,
-    gap = 4,
-    capSeedArtist = 2,
-    lam = 0.78,
-    freshNoise = 0.15,
-    gammaMax = 0.9,
+    k = 25, theta = 0.45, capArtist = 2, capAlbum = 1, gap = 4, capSeedArtist = 2,
+    lam = 0.78, freshNoise = FRESH_NOISE, gammaMax = 0.9,
+    rng = Math.random, allow = null, exclude = null,
   } = opts;
+  if (!anchors.length) return [];
+  const { N, nbrIdx, nbrW, emb, embNorms, catalog, canon, nGlobal, titleKeys } = STATE;
+  const K = STATE.meta.top_k_neighbors, D = STATE.meta.emb_dim;
+  const banned = new Set(exclude || []);
+  const seedArtists = new Set(), usedTitles = new Set();
+  for (const a of anchors) {
+    seedArtists.add(canon[a.i]);
+    if (!a.keep) { banned.add(a.i); usedTitles.add(titleKeys[a.i]); }
+  }
 
-  const N = STATE.meta.n_items;
-  const K_NBR = STATE.meta.top_k_neighbors;
-  const D = STATE.meta.emb_dim;
-  const seedSet = new Set(seedIndices);
-  const seedArtists = new Set(seedIndices.map(s => STATE.catalog[s][3]));
-
-  // 1. Accumulate distilled Neon+Claude hybrid neighbor scores
+  // 1. Distilled hybrid neighbour scores
   const scores = new Float32Array(N);
-  const touched = new Uint8Array(N);
-  for (const s of seedIndices) {
-    const off = s * K_NBR;
-    for (let j = 0; j < K_NBR; j++) {
-      const nb = STATE.nbrIdx[off + j];
-      if (!seedSet.has(nb)) {
-        scores[nb] += STATE.nbrW[off + j] / 255.0;
-        touched[nb] = 1;
-      }
-    }
+  for (const a of anchors) {
+    const off = a.i * K;
+    for (let j = 0; j < K; j++) scores[nbrIdx[off + j]] += (a.w * nbrW[off + j]) / 255;
+    if (a.keep) scores[a.i] += 0.35 + a.w;
   }
 
-  // 2. Add dense Two-Tower 64-d semantic score across all 30k tracks (handles sparse multi-seed unions)
-  const q = new Float32Array(D);
-  for (const s of seedIndices) {
-    const off = s * D;
-    const invN = 1.0 / STATE.embNorms[s];
-    for (let d = 0; d < D; d++) q[d] += STATE.emb[off + d] * invN;
+  // 2. Dense 64-d cosine, one query vector per embedding space
+  const q = [null, null];
+  for (const a of anchors) {
+    const sp = spaceOf(a.i), v = (q[sp] ||= new Float32Array(D));
+    for (let d = 0, o = a.i * D, inv = a.w / embNorms[a.i]; d < D; d++) v[d] += emb[o + d] * inv;
   }
-  let qNorm = 0;
-  for (let d = 0; d < D; d++) qNorm += q[d] * q[d];
-  qNorm = Math.sqrt(Math.max(qNorm, 1e-8));
-  for (let d = 0; d < D; d++) q[d] /= qNorm;
-
+  for (const v of q) {
+    if (!v) continue;
+    let n = 0;
+    for (let d = 0; d < D; d++) n += v[d] * v[d];
+    n = Math.sqrt(Math.max(n, 1e-8));
+    for (let d = 0; d < D; d++) v[d] /= n;
+  }
   for (let i = 0; i < N; i++) {
-    if (seedSet.has(i)) {
-      scores[i] = -1e9;
-      continue;
-    }
-    const off = i * D;
+    const v = q[i < nGlobal ? 0 : 1];
+    if (!v) continue;
     let dot = 0;
-    for (let d = 0; d < D; d++) dot += STATE.emb[off + d] * q[d];
-    const cos = dot / STATE.embNorms[i];
-    if (cos > 0) scores[i] += 0.22 * cos;
+    for (let d = 0, o = i * D; d < D; d++) dot += emb[o + d] * v[d];
+    if (dot > 0) scores[i] += (0.22 * dot) / embNorms[i];
   }
 
-  // 3. Take top-300 candidate pool for Stage 3 Discovery Knob + MMR
-  const poolSize = 300;
-  const topPool = [];
-  // Fast threshold pass to avoid full 30k sort
-  let minCut = 0.05;
-  for (let i = 0; i < N; i++) {
-    if (scores[i] > minCut) topPool.push(i);
+  // 3. Top-300 candidate pool
+  const ok = (i) => !banned.has(i) && (!allow || allow(i));
+  let pool = [];
+  for (let i = 0; i < N; i++) if (scores[i] > 0.05 && ok(i)) pool.push(i);
+  if (pool.length < 300) {
+    pool = [];
+    for (let i = 0; i < N; i++) if (scores[i] > 0 && ok(i)) pool.push(i);
   }
-  if (topPool.length < poolSize) {
-    topPool.length = 0;
-    for (let i = 0; i < N; i++) if (!seedSet.has(i)) topPool.push(i);
-  }
-  topPool.sort((a, b) => scores[b] - scores[a]);
-  const pool = topPool.slice(0, poolSize);
+  pool.sort((a, b) => scores[b] - scores[a]);
+  pool.length = Math.min(pool.length, 300);
+  if (!pool.length) return [];
 
-  // 4. Discovery Knob: z(score) - (gammaMax * theta) * z(log_pop) + freshness noise
-  const pScores = pool.map(i => scores[i]);
-  const pLogs = pool.map(i => STATE.logPop[i]);
-  const zNorm = (arr) => {
+  // 4. Discovery Knob: z(score) - gammaMax * theta * z(log pop) + freshness noise
+  const z = (arr) => {
     const mu = arr.reduce((a, b) => a + b, 0) / arr.length;
     const sd = Math.sqrt(arr.reduce((a, b) => a + (b - mu) ** 2, 0) / arr.length) || 1;
-    return arr.map(v => (v - mu) / sd);
+    return arr.map((v) => (v - mu) / sd);
   };
-  const zS = zNorm(pScores);
-  const zP = zNorm(pLogs);
-  const gamma = gammaMax * theta;
-
-  const adj = zS.map((v, idx) => {
-    let val = v - gamma * zP[idx];
-    if (freshNoise > 0) {
-      // Box-Muller Gaussian exploration
-      let u = 0, w = 0;
-      while (u === 0) u = Math.random();
-      while (w === 0) w = Math.random();
-      val += freshNoise * Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * w);
-    }
-    return val;
-  });
-
-  // Min-max normalize adj to [0, 1] for MMR tradeoff
+  const zS = z(pool.map((i) => scores[i])), zP = z(pool.map((i) => STATE.logPop[i]));
+  const adj = zS.map((v, n) => v - gammaMax * theta * zP[n] + (freshNoise > 0 ? freshNoise * gauss(rng) : 0));
   const aMin = Math.min(...adj), aMax = Math.max(...adj);
-  const sNorm = adj.map(v => (v - aMin) / (aMax - aMin + 1e-8));
+  const rel = adj.map((v) => (v - aMin) / (aMax - aMin + 1e-8));
 
-  // 5. Artist/Album/Gap-Capped MMR (exact port of slate_and_bandit.py)
-  const chosen = [];
-  const chosenLocal = [];
-  const maxRed = new Float32Array(pool.length);
-  const live = new Uint8Array(pool.length).fill(1);
-  const artCnt = new Map();
-  const albCnt = new Map();
+  // 5. Artist/album/gap-capped MMR
+  const albumKey = (i) => `${canon[i]}|${(catalog[i][2] || "").toLowerCase()}`;
+  const chosen = [], maxRed = new Float32Array(pool.length), live = new Uint8Array(pool.length).fill(1);
+  const artCnt = new Map(), albCnt = new Map();
+  pool.forEach((i, n) => { if (usedTitles.has(titleKeys[i])) live[n] = 0; });
 
   while (chosen.length < k) {
-    const recentArts = new Set(chosen.slice(-gap).map(idx => STATE.catalog[idx][3]));
-    let bestLocal = -1, bestVal = -1e9;
-    let fallbackLocal = -1, fallbackVal = -1e9;
-
+    const recent = new Set(chosen.slice(-gap).map((i) => canon[i]));
+    let best = -1, bestV = -1e9, fall = -1, fallV = -1e9;
     for (let j = 0; j < pool.length; j++) {
       if (!live[j]) continue;
-      const val = lam * sNorm[j] - (1 - lam) * maxRed[j];
-      const art = STATE.catalog[pool[j]][3];
-      if (!recentArts.has(art)) {
-        if (val > bestVal) { bestVal = val; bestLocal = j; }
-      }
-      if (val > fallbackVal) { fallbackVal = val; fallbackLocal = j; }
+      const v = lam * rel[j] - (1 - lam) * maxRed[j];
+      if (v > bestV && !recent.has(canon[pool[j]])) { bestV = v; best = j; }
+      if (v > fallV) { fallV = v; fall = j; }
     }
-
-    const pick = bestLocal !== -1 ? bestLocal : fallbackLocal;
+    const pick = best !== -1 ? best : fall;
     if (pick === -1) break;
 
-    const item = pool[pick];
+    const item = pool[pick], art = canon[item], alb = albumKey(item), title = titleKeys[item];
     chosen.push(item);
-    chosenLocal.push(pick);
     live[pick] = 0;
-
-    const art = STATE.catalog[item][3];
-    const albKey = art + "|" + (STATE.catalog[item][2] || "").toLowerCase();
-    const na = (artCnt.get(art) || 0) + 1;
-    const nb = (albCnt.get(albKey) || 0) + 1;
-    artCnt.set(art, na);
-    albCnt.set(albKey, nb);
-
+    const na = (artCnt.get(art) || 0) + 1, nb = (albCnt.get(alb) || 0) + 1;
+    artCnt.set(art, na); albCnt.set(alb, nb);
     const artLimit = seedArtists.has(art) ? Math.min(capArtist, capSeedArtist) : capArtist;
     for (let j = 0; j < pool.length; j++) {
       if (!live[j]) continue;
-      const cand = pool[j];
-      const cArt = STATE.catalog[cand][3];
-      const cAlb = cArt + "|" + (STATE.catalog[cand][2] || "").toLowerCase();
-      if (na >= artLimit && cArt === art) live[j] = 0;
-      else if (nb >= capAlbum && cAlb === albKey) live[j] = 0;
-      else {
-        const sim = embCosine(cand, item);
-        if (sim > maxRed[j]) maxRed[j] = sim;
-      }
+      const c = pool[j];
+      if ((na >= artLimit && canon[c] === art) || (nb >= capAlbum && albumKey(c) === alb) || titleKeys[c] === title) live[j] = 0;
+      else { const sim = embCosine(c, item); if (sim > maxRed[j]) maxRed[j] = sim; }
     }
   }
   return chosen;
 }
 
-// --- Browser Taste-Cluster Decomposition (K-Means++ + Silhouette) ---
+/** Popular tracks that share the given moods. moods: Map(mood -> weight) */
+function moodTracks(moods, allow, n = 10) {
+  const hits = [];
+  for (let i = 0; i < STATE.N; i++) {
+    if (!allow(i)) continue;
+    let s = 0;
+    for (const m of STATE.moods[i]) s += (moods.get(m) || 0) * STATE.moodIdf.get(m);
+    hits.push([i, s + 0.15 * STATE.logPop[i]]);
+  }
+  return hits.sort((a, b) => b[1] - a[1]).slice(0, n).map((h) => h[0]);
+}
+
+function moodProfile(items) {
+  const m = new Map();
+  for (const i of items) for (const x of STATE.moods[i]) m.set(x, (m.get(x) || 0) + 1 / items.length);
+  return m;
+}
+const topMoods = (profile, n = 2) => [...profile].sort((a, b) => b[1] * STATE.moodIdf.get(b[0]) - a[1] * STATE.moodIdf.get(a[0])).slice(0, n).map((x) => x[0]);
+
+function artistTracks(i, space, scene, n = 4) {
+  const all = (STATE.byArtist.get(artistKey(T(i)[0])) || []).filter((j) => spaceOf(j) === space);
+  const inScene = scene < 0 ? all : all.filter((j) => langOf(j) === scene);
+  return (inScene.length ? inScene : all).slice(0, n);
+}
+
+/**
+ * Make anchors usable for a target scene. Playlist data never links the Global and
+ * Hindi/Marathi halves, so a crossing uses the same artist's songs, else shared moods.
+ */
+function planAnchors(anchors, scene) {
+  const target = sceneSpace(scene);
+  if (target === -1 || anchors.some((a) => spaceOf(a.i) === target)) {
+    // A Hindi/Marathi song that only exists in the Global half still deserves its own scene.
+    const extra = [];
+    for (const a of anchors) {
+      if (langOf(a.i) > 0 && spaceOf(a.i) === 0) {
+        const near = artistTracks(a.i, 1, langOf(a.i));
+        near.forEach((i) => extra.push({ i, w: a.w / near.length, keep: true }));
+      }
+    }
+    // Hindi to Marathi (or back) has thin playlist overlap: steady it with the artist's own
+    // songs in that scene, or songs of the same mood.
+    if (scene > 0 && !anchors.some((a) => langOf(a.i) === scene)) {
+      let near = [...new Set(anchors.flatMap((a) => artistTracks(a.i, 1, scene).filter((i) => langOf(i) === scene)))];
+      if (!near.length) near = moodTracks(moodProfile(anchors.map((a) => a.i)), (i) => spaceOf(i) === 1 && langOf(i) === scene, 8);
+      near.forEach((i) => extra.push({ i, w: 1 / near.length, keep: true }));
+    }
+    return { anchors: [...anchors, ...extra], how: null };
+  }
+  const near = [], names = new Set();
+  for (const a of anchors) {
+    const hits = artistTracks(a.i, target, scene);
+    if (hits.length) names.add(T(a.i)[0]);
+    hits.forEach((i) => near.push({ i, w: a.w / hits.length, keep: true }));
+  }
+  if (near.length) return { anchors: near, how: "artist", names: [...names] };
+  const profile = moodProfile(anchors.map((a) => a.i));
+  const hits = moodTracks(profile, (i) => spaceOf(i) === target && langOf(i) === scene);
+  return { anchors: hits.map((i) => ({ i, w: 1 / hits.length, keep: true })), how: "mood", moods: topMoods(profile) };
+}
+
+/** Recommend for the current scene, optionally blending one guest from other scenes per four songs. */
+function buildList(anchors, k, extra = {}) {
+  const { theta, cap, fresh, scene, blend } = STATE.settings;
+  const base = {
+    theta, capArtist: cap, freshNoise: fresh ? FRESH_NOISE : 0,
+    rng: mulberry32(STATE.noiseSeed), ...extra,
+  };
+  const plan = planAnchors(anchors, scene);
+  const main = recommendTracks(plan.anchors, { ...base, k, allow: scene < 0 ? null : (i) => langOf(i) === scene });
+  if (!blend || !anchors.length) return { items: main, plan };
+
+  const home = scene < 0 ? new Set(anchors.map((a) => langOf(a.i))) : new Set([scene]);
+  const others = [0, 1, 2].filter((l) => !home.has(l) && STATE.langCount[l] > 20);
+  const per = Math.ceil(Math.floor(k / 4) / Math.max(others.length, 1));
+  const lists = others.map((l) =>
+    recommendTracks(planAnchors(anchors, l).anchors, { ...base, k: per, capArtist: 1, allow: (i) => langOf(i) === l }));
+  const guests = [];
+  for (let r = 0; r < per; r++) for (const l of lists) if (l[r] !== undefined && !main.includes(l[r])) guests.push(l[r]);
+  const items = [];
+  let m = 0, g = 0;
+  while (items.length < k && (m < main.length || g < guests.length)) {
+    if (((items.length + 1) % 4 === 0 && g < guests.length) || m >= main.length) items.push(guests[g++]);
+    else items.push(main[m++]);
+  }
+  return { items, plan };
+}
+
+/** Split a listening history into mixes: by scene first (vectors only compare within one), then by taste. */
 function clusterSeedsIntoMixes(seedIndices) {
+  const byScene = new Map();
+  for (const i of seedIndices) {
+    const k = spaceOf(i) ? langOf(i) : 0;
+    if (!byScene.has(k)) byScene.set(k, []);
+    byScene.get(k).push(i);
+  }
+  let parts = [...byScene.values()];
+  if (parts.some((p) => p.length > 1)) parts = parts.filter((p) => p.length > 1); // a lone song is not a mix
+  const groups = parts.flatMap(tasteClusters).sort((a, b) => b.length - a.length).slice(0, 6);
+  const total = groups.reduce((s, g) => s + g.length, 0);
+  return groups.map((items) => ({ ...describeCluster(items), items, weight: items.length / total }));
+}
+
+/** K-Means++ with cosine silhouette model selection. All items must share one embedding space. */
+function tasteClusters(seedIndices) {
   const n = seedIndices.length;
-  if (n < 5) return [{ name: "All Seeds Mix", items: seedIndices, weight: 1.0 }];
+  if (n < 5) return [seedIndices];
 
   const D = STATE.meta.emb_dim;
-  const vecs = seedIndices.map(idx => {
-    const off = idx * D, inv = 1.0 / STATE.embNorms[idx];
-    const v = new Float32Array(D);
-    for (let d = 0; d < D; d++) v[d] = STATE.emb[off + d] * inv;
-    return v;
-  });
-
+  const vecs = seedIndices.map((i) => Float32Array.from(vecOf(i).v));
   const dot = (a, b) => { let s = 0; for (let d = 0; d < D; d++) s += a[d] * b[d]; return s; };
   const maxK = Math.min(5, Math.floor(n / 2));
-
   let bestK = 1, bestSil = 0.08, bestAssign = new Array(n).fill(0);
 
   for (let K = 2; K <= maxK; K++) {
-    // Deterministic farthest-first K-Means++ initialization
-    const cents = [vecs[0].slice()];
+    const cents = [vecs[0].slice()]; // deterministic farthest-first start
     while (cents.length < K) {
-      let farIdx = 0, farDist = -1;
+      let far = 0, farDist = -1;
       for (let i = 0; i < n; i++) {
-        let minD = 2.0;
-        for (const c of cents) minD = Math.min(minD, 1.0 - dot(vecs[i], c));
-        if (minD > farDist) { farDist = minD; farIdx = i; }
+        let m = 2;
+        for (const c of cents) m = Math.min(m, 1 - dot(vecs[i], c));
+        if (m > farDist) { farDist = m; far = i; }
       }
-      cents.push(vecs[farIdx].slice());
+      cents.push(vecs[far].slice());
     }
-
-    let assign = new Array(n).fill(0);
+    const assign = new Array(n).fill(0);
     for (let iter = 0; iter < 15; iter++) {
       let changed = false;
       for (let i = 0; i < n; i++) {
-        let bestC = 0, bestSim = -2;
-        for (let c = 0; c < K; c++) {
-          const s = dot(vecs[i], cents[c]);
-          if (s > bestSim) { bestSim = s; bestC = c; }
-        }
-        if (assign[i] !== bestC) { assign[i] = bestC; changed = true; }
+        let bc = 0, bs = -2;
+        for (let c = 0; c < K; c++) { const s = dot(vecs[i], cents[c]); if (s > bs) { bs = s; bc = c; } }
+        if (assign[i] !== bc) { assign[i] = bc; changed = true; }
       }
       if (!changed) break;
       for (let c = 0; c < K; c++) {
         const sum = new Float32Array(D);
         let cnt = 0;
-        for (let i = 0; i < n; i++) {
-          if (assign[i] === c) {
-            for (let d = 0; d < D; d++) sum[d] += vecs[i][d];
-            cnt++;
-          }
-        }
-        if (cnt > 0) {
-          let nm = Math.sqrt(dot(sum, sum)) || 1;
-          for (let d = 0; d < D; d++) cents[c][d] = sum[d] / nm;
-        }
+        for (let i = 0; i < n; i++) if (assign[i] === c) { for (let d = 0; d < D; d++) sum[d] += vecs[i][d]; cnt++; }
+        if (cnt) { const nm = Math.sqrt(dot(sum, sum)) || 1; for (let d = 0; d < D; d++) cents[c][d] = sum[d] / nm; }
       }
     }
-
-    // Cosine silhouette score
-    let silSum = 0;
     const sizes = new Array(K).fill(0);
-    assign.forEach(c => sizes[c]++);
-    if (sizes.some(sz => sz < 2)) continue;
+    assign.forEach((c) => sizes[c]++);
+    if (sizes.some((s) => s < 2)) continue;
 
+    let silSum = 0;
     for (let i = 0; i < n; i++) {
-      const ci = assign[i];
-      let a = 0, aCnt = 0;
-      const bSums = new Array(K).fill(0);
-      for (let j = 0; j < n; j++) {
-        if (i === j) continue;
-        const dist = 1.0 - dot(vecs[i], vecs[j]);
-        if (assign[j] === ci) { a += dist; aCnt++; }
-        else bSums[assign[j]] += dist;
-      }
-      a /= Math.max(aCnt, 1);
-      let b = 2.0;
-      for (let c = 0; c < K; c++) if (c !== ci) b = Math.min(b, bSums[c] / sizes[c]);
+      const ci = assign[i], sums = new Array(K).fill(0);
+      for (let j = 0; j < n; j++) if (i !== j) sums[assign[j]] += 1 - dot(vecs[i], vecs[j]);
+      const a = sums[ci] / Math.max(sizes[ci] - 1, 1);
+      let b = 2;
+      for (let c = 0; c < K; c++) if (c !== ci) b = Math.min(b, sums[c] / sizes[c]);
       silSum += (b - a) / Math.max(a, b, 1e-6);
     }
-    const sil = silSum / n;
-    if (sil > bestSil) { bestSil = sil; bestK = K; bestAssign = assign.slice(); }
+    if (silSum / n > bestSil) { bestSil = silSum / n; bestK = K; bestAssign = assign; }
   }
 
   const groups = Array.from({ length: bestK }, () => []);
   bestAssign.forEach((c, i) => groups[c].push(seedIndices[i]));
-
-  return groups
-    .filter(g => g.length > 0)
-    .sort((a, b) => b.length - a.length)
-    .map((items, idx) => {
-      // Name cluster from most frequent cultural tags across its tracks
-      const tagFreq = new Map();
-      for (const it of items) {
-        const tags = (STATE.catalog[it][6] || "").split(" ").filter(Boolean);
-        for (const t of tags) tagFreq.set(t, (tagFreq.get(t) || 0) + 1);
-      }
-      const topTags = [...tagFreq.entries()]
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 2)
-        .map(([t]) => t[0].toUpperCase() + t.slice(1));
-      const label = topTags.length ? `${topTags.join(" & ")} Mix` : `Daily Mix ${idx + 1}`;
-      return { name: label, items, weight: items.length / n };
-    });
+  return groups.filter((g) => g.length);
 }
 
-// --- Search & Resolution ---
-function searchCatalog(query, limit = 12) {
+function describeCluster(items) {
+  const langs = [0, 0, 0];
+  items.forEach((i) => langs[langOf(i)]++);
+  const lead = langs.indexOf(Math.max(...langs));
+  const scene = lead > 0 && langs[lead] / items.length >= 0.6 ? sceneName(lead) : "";
+  const profile = moodProfile(items);
+  profile.delete("Bollywood");
+  const moods = topMoods(new Map([...profile].filter(([, w]) => w >= 0.2)), scene ? 1 : 2);
+  const artists = [...new Set(items.map((i) => T(i)[0]))];
+  let name = moods.map((m, n) => (n || scene ? (/^[A-Z][a-z]/.test(m) && !/Latin|French|Sufi/.test(m) ? m[0].toLowerCase() + m.slice(1) : m) : m)).join(" and ");
+  if (scene) name = name ? `${scene} ${name}` : `${scene} favourites`;
+  return { name: name || `Around ${artists[0]}`, artists: artists.slice(0, 4) };
+}
+
+/* ------------------------------------------------------------------ 5. Matching */
+
+function searchCatalog(query, { limit = 8, scene = -1 } = {}) {
   const nq = normStr(query);
-  if (!nq) return [];
-  const toks = nq.split(" ").filter(Boolean);
-  const hits = [];
-  const N = STATE.catalog.length;
-  for (let i = 0; i < N; i++) {
-    const key = STATE.searchKeys[i];
-    let ok = true;
-    for (const t of toks) {
-      if (!key.includes(t)) { ok = false; break; }
+  if (!nq) return { hits: [], others: [] };
+  const toks = nq.split(" ");
+  const scan = (keys, tokens, bonusFn) => {
+    const hits = [];
+    for (let i = 0; i < STATE.N; i++) {
+      const key = keys[i];
+      let starts = 0, all = true;
+      for (const t of tokens) {
+        const at = key.indexOf(t);
+        if (at < 0) { all = false; break; }
+        if (key.includes(` ${t}`)) starts++;
+      }
+      if (all) hits.push([i, T(i)[4] * (spaceOf(i) ? 8 : 1) + (starts === tokens.length ? 400 : 0) + bonusFn(i)]);
     }
-    if (ok) {
-      // Rank exact prefix & higher playlist count first
-      const bonus = key.startsWith(nq) ? 500 : 0;
-      hits.push([i, STATE.catalog[i][4] + bonus]);
+    return hits;
+  };
+  let hits = scan(STATE.searchKeys, toks, (i) => {
+    const t = STATE.titleKeys[i];
+    return t === nq ? 600 : t.startsWith(nq) || STATE.searchKeys[i].startsWith(` ${nq}`) ? 300 : 0;
+  });
+  if (hits.length < 3 && nq.length > 2) { // nothing by spelling: try by sound
+    STATE.soundKeys ||= STATE.searchKeys.map(soundKey);
+    const seen = new Set(hits.map((h) => h[0]));
+    hits = hits.concat(scan(STATE.soundKeys, soundKey(nq).split(" "), () => -500).filter((h) => !seen.has(h[0])));
+  }
+  const ids = hits.sort((a, b) => b[1] - a[1]).map((h) => h[0]);
+  const inScene = scene < 0 ? ids : ids.filter((i) => langOf(i) === scene);
+  return {
+    hits: inScene.slice(0, limit),
+    others: scene < 0 || inScene.length >= 3 ? [] : ids.filter((i) => langOf(i) !== scene).slice(0, 4),
+  };
+}
+
+function titleVariants(title) {
+  const out = new Set();
+  const add = (s) => { const n = normStr(s); if (n) out.add(n); };
+  add(title);
+  const head = String(title).split(/[|｜]/)[0];
+  add(head);
+  const parts = head.split(/\s[-–—]\s|:\s/);
+  if (parts.length > 1) { add(parts[0]); add(parts[1]); }
+  return [...out];
+}
+
+const LABEL_CHANNEL = /\b(music|records|official|entertainment|films?|movies|series|company|rajshri|saregama|zee|yrf|tips|channel|songs|lyrics|audio|video)\b/i;
+
+/** Resolve an outside play (history entry, share link) to a catalog index, or null. */
+function matchSong({ artist = "", title = "", vid = "" }) {
+  if (vid && STATE.byVid.has(vid)) return STATE.byVid.get(vid);
+  if (!title) return null;
+  const ak = artistKey(artist), hay = ` ${fold(artist)} ${fold(title)} `;
+  let best = null, bestS = 0;
+  for (const v of titleVariants(title)) {
+    const cands = STATE.byTitle.get(v) || [];
+    for (const i of cands) {
+      const toks = normStr(T(i)[0]).split(" ").filter((t) => t.length > 2);
+      let s = 0;
+      if (ak && artistKey(T(i)[0]) === ak) s = 3;
+      else if (toks.length) s = (2 * toks.filter((t) => hay.includes(` ${t} `)).length) / toks.length;
+      // Hindi/Marathi uploads often sit on a label's channel, where only the title can match.
+      if (!s && spaceOf(i) === 1 && cands.length === 1 && v.length >= 8 && v.includes(" ")
+        && (!artist || LABEL_CHANNEL.test(artist) || LABEL_CHANNEL.test(T(i)[0]))) s = 0.3;
+      if (s > bestS) { bestS = s; best = i; }
     }
   }
-  hits.sort((a, b) => b[1] - a[1]);
-  return hits.slice(0, limit).map(x => x[0]);
+  return best;
 }
 
-function resolveQuery(line) {
-  const clean = line.replace(/\s[-—]\s/, " ");
-  const res = searchCatalog(clean, 1);
-  return res.length ? res[0] : null;
+/** One pasted line: "Artist - Title", a share sentence, a YouTube link, or loose words. */
+async function matchLine(line) {
+  const link = line.match(/(?:[?&]v=|youtu\.be\/|\/shorts\/)([\w-]{11})/);
+  if (link) {
+    const vid = link[1];
+    if (STATE.byVid.has(vid)) return STATE.byVid.get(vid);
+    try {
+      const u = encodeURIComponent(`https://www.youtube.com/watch?v=${vid}`);
+      const d = await fetchJson(`https://www.youtube.com/oembed?url=${u}&format=json`);
+      return matchSong({ artist: (d.author_name || "").replace(/ - Topic$/, ""), title: d.title || "" });
+    } catch { return null; }
+  }
+  const text = line.replace(/https?:\/\/\S+/g, "").replace(/^\s*(?:\d{1,3}[.)]|[-*•])\s+/, "").trim();
+  if (!text) return null;
+  const said = text.match(/["“](.+?)["”]\s+by\s+(.+)$/i) || text.match(/^(.+?)\s+by\s+(.+)$/i);
+  if (said) {
+    const hit = matchSong({ title: said[1], artist: said[2] }) ?? searchCatalog(`${said[2]} ${said[1]}`, { limit: 1 }).hits[0];
+    if (hit !== undefined) return hit;
+  }
+  const parts = text.split(/\s[-–—]\s|\t/);
+  if (parts.length > 1) {
+    const [a, b] = [parts[0], parts.slice(1).join(" - ")];
+    const hit = matchSong({ artist: a, title: b }) ?? matchSong({ artist: b, title: a });
+    if (hit !== null) return hit;
+  }
+  return searchCatalog(text, { limit: 1 }).hits[0] ?? null;
 }
 
-// --- Live 30s iTunes Preview + YTM Playback ---
-async function playPreview(trackIdx) {
-  const tr = STATE.catalog[trackIdx];
-  const [artist, title] = tr;
-  const card = document.getElementById("nowPlayingCard");
-  const audio = document.getElementById("audioPlayer");
-  card.classList.remove("hidden");
+const GENRE_MOODS = [
+  [/hip-?hop|rap/i, ["Hip-hop"]], [/r&b|soul/i, ["Soul and R&B"]], [/alternative|indie/i, ["Indie", "Rock"]],
+  [/singer/i, ["Acoustic"]], [/dance/i, ["Party", "Electronic"]], [/electronic|house|techno/i, ["Electronic"]],
+  [/metal/i, ["Metal", "Rock"]], [/rock/i, ["Rock"]], [/k-?pop|korean/i, ["K-pop"]], [/latin|urbano|música/i, ["Latin"]],
+  [/country/i, ["Country"]], [/jazz/i, ["Jazz"]], [/blues/i, ["Blues"]], [/reggae/i, ["Reggae"]], [/afro/i, ["Afrobeats"]],
+  [/classical/i, ["Classical"]], [/devotional|spiritual/i, ["Devotional"]], [/ghazal/i, ["Ghazal"]], [/sufi/i, ["Sufi"]],
+  [/bollywood|soundtrack|filmi/i, ["Bollywood"]], [/folk/i, ["Folk"]], [/french|fran/i, ["French"]], [/pop/i, ["Pop"]],
+];
 
-  document.getElementById("npTitle").textContent = title;
-  document.getElementById("npArtist").textContent = `${artist} • ${(tr[5] / 100).toFixed(2)} bits novelty`;
-  const ytmUrl = `https://music.youtube.com/search?q=${encodeURIComponent(artist + " " + title)}`;
-  document.getElementById("npYtm").href = ytmUrl;
-
-  STATE.playingIdx = trackIdx;
-  STATE.playStartMs = Date.now();
-  highlightPlaying();
-
-  if (STATE.previewCache.has(trackIdx)) {
-    const cached = STATE.previewCache.get(trackIdx);
-    document.getElementById("npArt").src = cached.art || "";
-    if (cached.url) {
-      audio.src = cached.url;
-      audio.play().catch(() => {});
+/** Turn an iTunes result into a seed: artist mean if we know the artist, else genre neighbours. */
+function coldStartSeed(hit) {
+  const base = { t: "cold", artist: hit.artistName, title: hit.trackName, art: hit.artworkUrl100 || "" };
+  const names = [hit.artistName, ...hit.artistName.split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bx\b|\band\b)\s*/i)];
+  for (const n of names) {
+    const own = n && STATE.byArtist.get(artistKey(n));
+    if (own?.length) {
+      const anchors = own.slice(0, 8);
+      return { ...base, anchors, how: "artist", label: `${plural(own.length, "song")} by ${T(own[0])[0]}` };
     }
+  }
+  const genre = hit.primaryGenreName || "";
+  const moods = new Map((GENRE_MOODS.find(([re]) => re.test(genre))?.[1] || ["Pop"]).map((m) => [m, 1]));
+  let lang = /marathi/i.test(genre) ? 2 : /bollywood|hindi|indian|ghazal|devotional|sufi/i.test(genre) ? 1 : 0;
+  if (!lang && STATE.settings.scene > 0) lang = STATE.settings.scene;
+  if (!STATE.langCount[lang]) lang = 0;
+  const anchors = moodTracks(moods, (i) => langOf(i) === lang, 12);
+  return { ...base, anchors, how: "genre", label: `popular ${genre || "pop"} songs` };
+}
+
+/* ------------------------------------------------------------------ 6. Playback */
+
+const PREVIEWS = new Map();  // i -> {url, art}
+const pending = new Map();   // i -> Promise
+const audio = $("audio");
+const P = { i: -1, listId: "", status: "idle", token: 0, misses: 0, live: false, liked: new Set() };
+
+function itunes(term, country, limit) {
+  return fetchJson(`https://itunes.apple.com/search?term=${encodeURIComponent(term)}&country=${country}&media=music&entity=song&limit=${limit}`)
+    .then((d) => d.results || []);
+}
+
+function findPreview(i) {
+  if (PREVIEWS.has(i)) return Promise.resolve(PREVIEWS.get(i));
+  if (pending.has(i)) return pending.get(i);
+  const [artist, title] = T(i);
+  const cleanTitle = STATE.titleKeys[i], cleanArtist = normStr(artist), regional = langOf(i) > 0;
+  const want = cleanTitle.split(" "), who = cleanArtist.split(" ").filter((t) => t.length > 2);
+  const rate = (r) => {
+    if (!r.previewUrl) return 0;
+    const rt = normStr(r.trackName).split(" "), ra = ` ${fold(r.artistName)} `;
+    const overlap = want.filter((t) => rt.includes(t)).length / Math.max(want.length, Math.min(rt.length, want.length + 2));
+    const same = artistKey(r.artistName) === artistKey(artist) ? 1 : who.length ? who.filter((t) => ra.includes(` ${t} `)).length / who.length : 0;
+    if (overlap < 0.6) return 0;
+    if (!same && !(regional && overlap > 0.9)) return 0; // wrong singer is worse than no preview
+    return overlap + same;
+  };
+  const job = (async () => {
+    const tries = regional
+      ? [[`${cleanArtist} ${cleanTitle}`, "in"], [cleanTitle, "in"]]
+      : [[`${cleanArtist} ${cleanTitle}`, "us"], [`${artist} ${title}`, "fr"]];
+    let info = { url: null, art: "" };
+    for (const [term, country] of tries) {
+      const best = (await itunes(term, country, 6)).map((r) => [rate(r), r]).sort((a, b) => b[0] - a[0])[0];
+      if (best && best[0] > 0) { info = { url: best[1].previewUrl, art: best[1].artworkUrl100 || "" }; break; }
+    }
+    PREVIEWS.set(i, info);
+    return info;
+  })().finally(() => pending.delete(i));
+  pending.set(i, job);
+  return job;
+}
+
+/** iOS only lets an <audio> play after an async fetch if it already played inside a tap. */
+const SILENCE = (() => {
+  const n = 800, b = new Uint8Array(44 + n).fill(128), v = new DataView(b.buffer);
+  const str = (o, s) => [...s].forEach((c, k) => { b[o + k] = c.charCodeAt(0); });
+  str(0, "RIFF"); v.setUint32(4, 36 + n, true); str(8, "WAVEfmt "); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 8000, true); v.setUint32(28, 8000, true);
+  v.setUint16(32, 1, true); v.setUint16(34, 8, true); str(36, "data"); v.setUint32(40, n, true);
+  return URL.createObjectURL(new Blob([b], { type: "audio/wav" }));
+})();
+let unlocked = false;
+function unlockAudio() {
+  if (unlocked) return;
+  audio.src = SILENCE;
+  audio.play().then(() => { unlocked = true; }).catch(() => {});
+}
+
+async function playTrack(i, listId, { auto = false } = {}) {
+  const token = ++P.token;
+  P.live = false;
+  audio.pause();
+  if (!auto) { P.misses = 0; unlockAudio(); }
+  Object.assign(P, { i, listId, status: "loading" });
+  setProgress(0);
+  renderPlayer();
+  tintFor(i);
+  let info;
+  try { info = await findPreview(i); }
+  catch { if (token === P.token) { P.status = "error"; renderPlayer(); } return; }
+  if (token !== P.token) return;
+  refreshArt(i);
+  if (!info.url) {
+    P.status = "none";
+    renderPlayer();
+    // Keep a hands-free queue moving past songs without a preview.
+    if (auto && ++P.misses < 5) { await sleep(1600); if (token === P.token) nextTrack(true); }
+    return;
+  }
+  P.misses = 0;
+  audio.src = info.url;
+  P.live = true;
+  P.status = "paused";
+  renderPlayer();
+  tintFor(i);
+  audio.play().catch(() => { if (token === P.token) { P.status = "paused"; renderPlayer(); } });
+}
+
+function togglePlay() {
+  if (P.i < 0) return;
+  if (P.status === "error") playTrack(P.i, P.listId);
+  else if (P.live) { if (audio.paused) audio.play().catch(() => {}); else audio.pause(); }
+}
+
+function peekNext() {
+  const items = LISTS.get(P.listId)?.items || [];
+  return items[items.indexOf(P.i) + 1];
+}
+function nextTrack(auto = false) {
+  const n = peekNext();
+  if (n !== undefined) playTrack(n, P.listId, { auto });
+  else { audio.pause(); P.status = "paused"; renderPlayer(); toast("That was the last song in this list"); }
+}
+
+function feedback(evt, reward) {
+  if (P.i < 0) return;
+  const by = LISTS.get(P.listId)?.policy || STATE.policy;
+  bandit.update(by.arm, reward, by.prop, by.by, { artist: T(P.i)[0], title: T(P.i)[1], evt });
+  renderBandit();
+}
+
+function setLike(on) {
+  const key = songKey(P.i);
+  const likes = STATE.history.likes.filter(([k]) => k !== key);
+  if (on) likes.push([key, 3]);
+  STATE.history.likes = likes;
+  saveHistory();
+  if (on && !P.liked.has(key)) { P.liked.add(key); feedback("like", 1.0); } // one reward per song per visit
+  toast(on ? "Liked. Your mixes will use it." : "Like removed");
+  renderPlayer();
+}
+const isLiked = (i) => STATE.history.likes.some(([k]) => k === songKey(i));
+
+audio.addEventListener("play", () => {
+  if (!P.live) return;
+  P.status = "playing"; renderPlayer();
+  const n = peekNext();
+  if (n !== undefined) findPreview(n).catch(() => {}); // so skip feels instant
+});
+audio.addEventListener("pause", () => { if (P.live && !audio.ended) { P.status = "paused"; renderPlayer(); } });
+audio.addEventListener("timeupdate", () => { if (P.live && audio.duration) setProgress(audio.currentTime / audio.duration); });
+audio.addEventListener("error", () => { if (P.live) { P.live = false; P.status = "error"; PREVIEWS.delete(P.i); renderPlayer(); } });
+audio.addEventListener("ended", () => {
+  if (!P.live) return;
+  if (document.visibilityState === "visible") feedback("complete", 0.6); // a pocketed phone is not a vote
+  nextTrack(true);
+});
+
+function setProgress(f) {
+  $("pBar").style.transform = `scaleX(${f.toFixed(4)})`;
+  if (P.status === "playing" && audio.duration) {
+    $("pState").textContent = `Preview ${Math.floor(audio.currentTime)} of ${Math.round(audio.duration)} s`;
+  }
+}
+
+function renderPlayer() {
+  if (P.i < 0) return;
+  const [artist, title] = T(P.i);
+  $("player").hidden = false;
+  document.documentElement.classList.add("has-player");
+  $("pTitle").textContent = title;
+  $("pArtist").textContent = artist;
+  if ($("pArt").dataset.i !== String(P.i) || PREVIEWS.get(P.i)?.art) {
+    $("pArt").dataset.i = P.i;
+    $("pArt").innerHTML = artHtml(P.i, true);
+  }
+  const on = P.status === "playing";
+  $("pToggle").innerHTML = icon(on ? "pause" : "play");
+  $("pToggle").setAttribute("aria-label", on ? "Pause" : "Play");
+  $("pToggle").disabled = P.status === "none" || P.status === "loading";
+  $("pToggle").style.opacity = P.status === "none" ? 0.35 : 1;
+  $("pState").textContent = {
+    loading: "Finding preview", none: "No preview for this one", error: "Preview failed, tap play to retry", paused: "Preview paused",
+  }[P.status] || "Preview playing";
+  const liked = isLiked(P.i);
+  $("pLike").setAttribute("aria-pressed", liked);
+  $("pLike").setAttribute("aria-label", liked ? "Remove like" : "Like");
+  $("pYtm").href = ytmUrl(P.i);
+  document.querySelectorAll(".tr").forEach((r) => r.classList.toggle("now", Number(r.dataset.i) === P.i && r.dataset.list === P.listId));
+  document.querySelectorAll(".dial-stations i").forEach((s) => s.classList.toggle("on", Number(s.dataset.i) === P.i));
+
+  if ("mediaSession" in navigator && window.MediaMetadata) {
+    const art = PREVIEWS.get(P.i)?.art;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title, artist, album: "VibeEngine preview",
+      artwork: art ? [{ src: art.replace("100x100", "512x512"), sizes: "512x512", type: "image/jpeg" }] : [],
+    });
+  }
+}
+
+/** Room glow: average colour of the cover when it can be read, else the song's own hue. */
+async function tintFor(i) {
+  const set = (c) => { if (P.i === i) document.documentElement.style.setProperty("--glow", c); };
+  const src = PREVIEWS.get(i)?.art;
+  if (!src) return set(`hsl(${hueOf(vecOf(i))} 45% 27%)`);
+  try {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.src = src.replace("100x100", "60x60");
+    await img.decode();
+    const c = Object.assign(document.createElement("canvas"), { width: 12, height: 12 }).getContext("2d");
+    c.drawImage(img, 0, 0, 12, 12);
+    const px = c.getImageData(0, 0, 12, 12).data;
+    let r = 0, g = 0, b = 0, w = 1e-6;
+    for (let p = 0; p < px.length; p += 4) {
+      const sat = Math.max(px[p], px[p + 1], px[p + 2]) - Math.min(px[p], px[p + 1], px[p + 2]) + 8;
+      r += px[p] * sat; g += px[p + 1] * sat; b += px[p + 2] * sat; w += sat;
+    }
+    const f = 105 / Math.max(r / w, g / w, b / w, 60);
+    set(`rgb(${[r, g, b].map((x) => Math.round((x / w) * f)).join(" ")})`);
+  } catch { /* keep the hue set at tap time */ }
+}
+
+/* ------------------------------------------------------------------ 7. Rendering */
+
+/* Songs without a cover get a groove print drawn from their own embedding,
+   so songs that sound alike look alike. */
+function vecOf(i) {
+  const D = STATE.meta.emb_dim, inv = 1 / STATE.embNorms[i];
+  return { v: Array.from(STATE.emb.subarray(i * D, i * D + D), (x) => x * inv), sp: spaceOf(i) };
+}
+function meanVec(items) {
+  const sp = spaceOf(items[0]), own = items.filter((i) => spaceOf(i) === sp).map((i) => vecOf(i).v);
+  const v = own[0].map((_, d) => own.reduce((s, x) => s + x[d], 0));
+  const n = Math.hypot(...v) || 1;
+  return { v: v.map((x) => x / n), sp };
+}
+const hueOf = ({ v, sp }) => Math.round((Math.atan2(v[sp + 1], v[sp]) * 180) / Math.PI + 360) % 360;
+/** With a class: white rings only, for use over a gradient. */
+function grooves(vec, cls = "") {
+  const { v } = vec, h = hueOf(vec), e = (d) => clamp(v[d] * 3.5, -1, 1);
+  const cx = (24 + e(3) * 16).toFixed(1), cy = (24 + e(4) * 16).toFixed(1);
+  let rings = "";
+  for (let r = 0; r < 6; r++) {
+    const a = e(5 + r), m = Math.abs(a);
+    rings += `<circle cx="${cx}" cy="${cy}" r="${5 + r * 7}" stroke="${cls ? "#fff" : `hsl(${h + a * 50} 55% ${Math.round(34 + m * 34)}%)`}" stroke-width="${(1.2 + m * 4.6).toFixed(1)}"/>`;
+  }
+  return `<svg ${cls ? `class="${cls}"` : ""} viewBox="0 0 48 48" fill="none" aria-hidden="true">${cls ? "" : `<path fill="hsl(${h} 38% 17%)" d="M0 0h48v48H0z"/>`}${rings}</svg>`;
+}
+
+const imgTag = (src, eager) => `<img alt="" src="${escapeHtml(src)}" referrerpolicy="no-referrer" decoding="async"${eager ? "" : ' loading="lazy"'} />`;
+function artHtml(i, eager = false) {
+  const src = PREVIEWS.get(i)?.art || (vidOf(i) ? `https://i.ytimg.com/vi/${vidOf(i)}/mqdefault.jpg` : "");
+  return grooves(vecOf(i)) + (src ? imgTag(src, eager) : "");
+}
+/** Once a preview brings a cover, use it in every row showing that song. */
+function refreshArt(i) {
+  if (PREVIEWS.get(i)?.art) document.querySelectorAll(`.tr[data-i="${i}"] .art`).forEach((el) => { el.innerHTML = artHtml(i, true); });
+}
+// Drop covers that fail, including YouTube's grey 120px "missing" image.
+document.addEventListener("error", (e) => { if (e.target.matches?.(".art img")) e.target.remove(); }, true);
+document.addEventListener("load", (e) => {
+  if (e.target.matches?.(".art img") && e.target.naturalWidth === 120 && e.target.src.includes("ytimg")) e.target.remove();
+}, true);
+
+const rarity = (i) => clamp((T(i)[5] / 100 - 11.5) / 4.7, 0, 1); // 11.5 to 16.2 bits
+const RARE_WORD = ["Very well known", "Well known", "Less known", "Rare"];
+function rareHtml(i) {
+  const b = T(i)[5] / 100, lvl = b < 13 ? 0 : b < 14.2 ? 1 : b < 15.2 ? 2 : 3;
+  return `<svg class="rare" viewBox="0 0 18 14" role="img" aria-label="${RARE_WORD[lvl]}">${[0, 1, 2, 3].map((n) =>
+    `<rect class="${n <= lvl ? "f" : ""}" x="${n * 5}" y="${9 - n * 3}" width="3" height="${5 + n * 3}" rx="1"/>`).join("")}</svg>`;
+}
+
+function rowsHtml(items, listId) {
+  return `<ol class="tracks">${items.map((i, n) => {
+    const [artist, title] = T(i), now = P.i === i && P.listId === listId;
+    return `<li class="tr${now ? " now" : ""}" data-i="${i}" data-list="${listId}">
+      <button class="tr-main" type="button" data-act="play">
+        <span class="rank num">${n + 1}</span><span class="art">${artHtml(i)}</span>
+        <span class="txt"><b>${escapeHtml(title)}</b><span>${escapeHtml(artist)}</span></span>${rareHtml(i)}
+      </button>
+      <button class="icon-btn" type="button" data-act="more" aria-label="More for ${escapeHtml(title)}">${icon("more")}</button>
+    </li>`;
+  }).join("")}</ol>`;
+}
+
+const PRESETS = {
+  0: [["Radiohead", "Weird Fishes"], ["Kendrick Lamar", "Money Trees"], ["Daft Punk", "Instant Crush"], ["Miles Davis", "So What"],
+    ["Tame Impala", "Let It Happen"], ["Nujabes", "Feather"], ["Bad Bunny", "Tití Me Preguntó"], ["Fred again", "Delilah"]],
+  1: [["Arijit Singh", "Channa Mereya"], ["A.R. Rahman", "Kun Faya Kun"], ["Anuv Jain", "Baarishein"], ["Kishore Kumar", "Raat Kali"],
+    ["Prateek Kuhad", "Kasoor"], ["Pritam", "Tum Se Hi"], ["Seedhe Maut", ""], ["Jagjit Singh", ""], ["Mohammed Rafi", ""], ["Atif Aslam", ""]],
+  2: [["Ajay-Atul", "Khel Mandala"], ["", "Sairat Jhala Ji"], ["Hrishikesh Ranade", ""], ["Ajay-Atul", "Jeev Rangla"],
+    ["Bela Shende", "Apsara Aali"], ["Avadhoot Gupte", "Rani Majhya Malyamandi"], ["Shreya Ghoshal", "Adhir Man Jhale"], ["Ajay-Atul", "Zingaat"], ["Sanju Rathod", "Shaky"], ["Swapnil Bandodkar", ""]],
+};
+
+/** Presets always come from the loaded catalog; gaps are filled with its most-playlisted songs. */
+function presetsFor(lang, n) {
+  if (!STATE.langCount[lang]) return [];
+  const out = [], seen = new Set();
+  const add = (i) => { if (i !== undefined && !seen.has(i)) { seen.add(i); out.push(i); } };
+  for (const [a, t] of PRESETS[lang]) {
+    if (out.length >= n) break;
+    const nt = normStr(t);
+    const byArtist = (STATE.byArtist.get(artistKey(a)) || []).filter((i) => langOf(i) === lang);
+    let hit = byArtist.find((i) => !nt || STATE.titleKeys[i].startsWith(nt));
+    if (hit === undefined && nt) hit = searchCatalog(`${a} ${t}`, { scene: lang, limit: 1 }).hits[0];
+    add(hit ?? byArtist[0]);
+  }
+  if (out.length < n) {
+    const artists = new Set(out.map((i) => STATE.canon[i]));
+    const top = [];
+    for (let i = 0; i < STATE.N; i++) if (langOf(i) === lang && (lang === 0 || spaceOf(i) === 1)) top.push(i);
+    for (const i of top.sort((x, y) => T(y)[4] - T(x)[4])) {
+      if (out.length >= n) break;
+      if (!artists.has(STATE.canon[i])) { artists.add(STATE.canon[i]); add(i); }
+    }
+  }
+  return out;
+}
+
+function presetList() {
+  const s = STATE.settings.scene;
+  if (s >= 0) return presetsFor(s, 10);
+  const lists = [presetsFor(2, 4), presetsFor(1, 4), presetsFor(0, 10)];
+  const out = [];
+  for (let r = 0; out.length < 12 && r < 10; r++) for (const l of lists) if (l[r] !== undefined && out.length < 12) out.push(l[r]);
+  return out;
+}
+
+function renderPills() {
+  const html = SCENES.filter((s) => s.id < 1 || !STATE.ready || STATE.langCount[s.id]).map((s) =>
+    `<button class="pill" type="button" data-act="scene" data-v="${s.id}" aria-pressed="${STATE.settings.scene === s.id}">${s.name}</button>`).join("");
+  $("scenePills").innerHTML = html;
+  $("tunePills").innerHTML = html;
+}
+
+const thetaWord = (t) => (t < 0.25 ? "Familiar" : t < 0.65 ? "Balanced" : "Deep cuts");
+const stationMarks = (items) => items.map((i) => `<i data-i="${i}" class="${P.i === i ? "on" : ""}" style="left:${(rarity(i) * 100).toFixed(1)}%"></i>`).join("");
+
+function seedTitle() {
+  if (STATE.mode === "weekly") return { title: "Discover Weekly", by: `New to you, from ${plural(historyItems().length, "song")} you play` };
+  const s = STATE.seeds.map((x) => (x.t === "track" ? { title: T(x.i)[1], by: T(x.i)[0] } : { title: x.title, by: x.artist }));
+  if (s.length === 1) return s[0];
+  return { title: `${s[0].title} + ${s.length - 1} more`, by: [...new Set(s.map((x) => x.by))].join(", ") };
+}
+
+function renderRadio() {
+  const active = STATE.mode === "weekly" || STATE.seeds.length > 0;
+  const { theta, cap, fresh, scene, blend } = STATE.settings;
+  if (!active) {
+    LISTS.delete("radio");
+    $("station").innerHTML = $("radioNote").innerHTML = "";
+    $("radioBody").innerHTML = `<div class="start"><h1>Pick a song to start a radio</h1><div class="tiles">${presetList().map((i) => `
+      <button class="tile" type="button" data-act="start" data-i="${i}"><span class="art">${artHtml(i, true)}</span>
+      <span class="txt"><b>${escapeHtml(T(i)[1])}</b><span>${escapeHtml(T(i)[0])}</span></span></button>`).join("")}</div></div>`;
     return;
   }
 
+  const { items, plan } = STATE.radio;
+  const { title, by } = seedTitle();
+  const chips = [`θ ${theta.toFixed(2)}`, `${cap} per artist`, fresh ? "Fresh picks" : "Fixed picks", ...(blend ? ["Blended"] : [])];
+  const showSeeds = STATE.mode === "seeds" && STATE.seeds.length > 1;
+  $("station").innerHTML = `
+    <div class="glass">
+      <h1 class="glass-title">${escapeHtml(title)}</h1><p class="by">${escapeHtml(by)}</p>
+      <a class="dial-link" href="#tune" aria-label="Tuned to ${thetaWord(theta)}, ${theta.toFixed(2)}. Open Tune.">
+        <div class="dial"><div class="dial-stations">${stationMarks(items)}</div><div class="dial-needle" style="left:${theta * 100}%"></div></div>
+        <div class="dial-labels"><span>Familiar</span><span>Balanced</span><span>Deep cuts</span></div>
+      </a>
+    </div>
+    <div class="chips">${chips.map((c) => `<a class="chip" href="#tune"><span>${c}</span></a>`).join("")}</div>
+    ${showSeeds ? `<div class="chips" role="group" aria-label="Songs this radio starts from">${STATE.seeds.map((s, n) => {
+      const name = s.t === "track" ? T(s.i)[1] : s.title;
+      return `<button class="chip seed" type="button" data-act="drop-seed" data-n="${n}" aria-label="Remove ${escapeHtml(name)}"><span><em>${escapeHtml(name)}</em>${icon("close")}</span></button>`;
+    }).join("")}</div>` : ""}`;
+
+  const notes = STATE.mode === "seeds" ? STATE.seeds.filter((s) => s.t === "cold").map((s) =>
+    `<div class="note"><b>${escapeHtml(s.title)}</b> is not in the catalog yet, so this radio starts from ${escapeHtml(s.label)}.${
+      s.how === "genre" ? ` ${escapeHtml(s.artist)} is new here too.` : ""}</div>`) : [];
+  if (plan?.how === "artist") notes.push(`<div class="note">Matched through ${escapeHtml(plan.names.join(" and "))}'s ${sceneName(scene)} songs.</div>`);
+  if (plan?.how === "mood") {
+    notes.push(`<div class="note">Playlists rarely mix this with ${sceneName(scene)} songs, so these match on mood${
+      plan.moods.length ? ` (${plan.moods.join(", ").toLowerCase()})` : ""} only. A ${sceneName(scene)} starting song gives a closer radio.<br>
+      <button class="link" type="button" data-act="start-over">Pick a ${sceneName(scene)} song</button></div>`);
+  }
+  $("radioNote").innerHTML = notes.join("");
+
+  if (!items.length) {
+    $("radioBody").innerHTML = `<div class="note"><b>No matches here.</b> Try another scene, or start from a different song.<br><button class="link" type="button" data-act="start-over">Start over</button></div>`;
+    return;
+  }
+  const artists = new Set(items.map((i) => STATE.canon[i])).size;
+  $("radioBody").innerHTML = `
+    <div class="acts">
+      <button class="btn" type="button" data-act="play-list" data-list="radio">${icon("play")}Play previews</button>
+      <button class="btn quiet" type="button" data-act="reshuffle">New picks</button>
+      <button class="icon-btn" type="button" data-act="list-more" data-list="radio" aria-label="Copy, share or open this list">${icon("more")}</button>
+    </div>
+    <p class="list-meta"><span>${plural(items.length, "song")}, ${plural(artists, "artist")}</span><span><svg class="rare" viewBox="0 0 18 14" aria-hidden="true"><rect class="f" y="9" width="3" height="5" rx="1"/><rect class="f" x="5" y="6" width="3" height="8" rx="1"/><rect class="f" x="10" y="3" width="3" height="11" rx="1"/><rect class="f" x="15" width="3" height="14" rx="1"/></svg>More bars, rarer song</span></p>
+    ${rowsHtml(items, "radio")}`;
+}
+
+function computeRadio() {
+  if (!STATE.ready) return;
+  if (STATE.mode === "weekly") STATE.radio = { items: buildWeekly(), plan: null };
+  else if (STATE.seeds.length) {
+    const anchors = STATE.seeds.flatMap((s) => (s.t === "track"
+      ? [{ i: s.i, w: 1 }]
+      : s.anchors.map((i) => ({ i, w: 1 / s.anchors.length, keep: true }))));
+    STATE.radio = buildList(anchors, 25);
+  } else STATE.radio = null;
+  if (STATE.radio) LISTS.set("radio", { items: STATE.radio.items, policy: { ...STATE.policy }, title: seedTitle().title });
+}
+function runRadio() { computeRadio(); renderRadio(); renderTuneDial(); }
+
+function renderTuneDial() {
+  const { theta, cap, fresh, blend } = STATE.settings;
+  $("theta").value = theta;
+  $("theta").setAttribute("aria-valuetext", `${thetaWord(theta)}, ${theta.toFixed(2)}`);
+  $("thetaName").textContent = thetaWord(theta);
+  $("thetaNum").textContent = `θ ${theta.toFixed(2)}`;
+  document.querySelector("#tuneDial .dial-needle").style.left = `${theta * 100}%`;
+  $("capVal").textContent = cap;
+  document.querySelector('[data-act="cap"][data-d="-1"]').disabled = cap <= 1;
+  document.querySelector('[data-act="cap"][data-d="1"]').disabled = cap >= 5;
+  $("fresh").checked = fresh;
+  $("blend").checked = blend;
+
+  const box = document.querySelector("#tuneDial .dial-stations"), items = STATE.radio?.items || [];
+  if (box.children.length !== items.length) box.innerHTML = stationMarks(items);
+  else items.forEach((i, n) => { // move existing marks so the shift is visible
+    const m = box.children[n];
+    m.dataset.i = i; m.style.left = `${(rarity(i) * 100).toFixed(1)}%`; m.classList.toggle("on", P.i === i);
+  });
+  if (!items.length) { $("tuneReadout").textContent = "Start a radio and its songs appear on this dial, common on the left, rare on the right."; return; }
+  const artists = new Set(items.map((i) => STATE.canon[i])).size;
+  const nov = items.reduce((s, i) => s + T(i)[5] / 100, 0) / items.length;
+  $("tuneReadout").innerHTML = `Each mark is a song in <b>${escapeHtml(seedTitle().title)}</b>, rarer to the right. <b>${artists}</b> artists in <b>${items.length}</b> songs, average rarity <b>${nov.toFixed(1)}</b> bits.`;
+}
+
+function renderBandit() {
+  const w = bandit.meanWeights();
+  $("banditArms").innerHTML = ARMS.map((arm, i) => {
+    const est = bandit.armFeatures(i).reduce((a, v, j) => a + v * w[j], 0);
+    const half = clamp(Math.abs(est), 0, 1) * 50;
+    return `<div class="arm${i === STATE.policy.arm ? " on" : ""}"><b>${arm.name}</b>
+      <div class="arm-track" role="img" aria-label="Estimated reward ${est.toFixed(2)}"><i style="left:${est >= 0 ? 50 : 50 - half}%;width:${half}%"></i></div>
+      <span class="num">${est >= 0 ? "+" : "−"}${Math.abs(est).toFixed(2)}</span></div>`;
+  }).join("");
+  $("banditStats").innerHTML = `
+    <div><dt>Reactions</dt><dd>${bandit.nEvents}</dd></div>
+    <div><dt>Recent skips</dt><dd>${Math.round(100 * bandit.recentSkipRate)}%</dd></div>
+    <div><dt>Set by</dt><dd>${STATE.policy.by === "bandit" ? "Bandit" : "You"}</dd></div>`;
+}
+
+function renderAbout() {
+  const m = STATE.meta, s1 = m.distilled_test_seed1, s5 = m.distilled_test_seed5;
+  const pct = (v) => (v === undefined ? "n/a" : `${(100 * v).toFixed(0)}%`), dec = (v) => (v === undefined ? "n/a" : v.toFixed(3));
+  $("aboutBody").innerHTML = `
+    ${s1 && s5 ? `<table><caption>Held-out test, ${s1.n_playlists ?? "unseen"} playlists</caption>
+      <thead><tr><th>Measure</th><th>1 song</th><th>5 songs</th></tr></thead><tbody>
+      <tr><th>A right song in the top 10</th><td>${pct(s1["HitRate@10"])}</td><td>${pct(s5["HitRate@10"])}</td></tr>
+      <tr><th>NDCG@10</th><td>${dec(s1["NDCG@10"])}</td><td>${dec(s5["NDCG@10"])}</td></tr>
+      <tr><th>Recall@50</th><td>${dec(s1["Recall@50"])}</td><td>${dec(s5["Recall@50"])}</td></tr></tbody></table>
+      <p>This test covers the ${STATE.nGlobal.toLocaleString()} Global songs. Hindi and Marathi were added later and have no held-out test yet.</p>` : ""}
+    <table><caption>Against YouTube Music radio, same 24 songs</caption>
+      <thead><tr><th>Top 30</th><th>YT Music</th><th>Here</th></tr></thead><tbody>
+      <tr><th>Songs by the starting artist</th><td>22.2%</td><td>6.5%</td></tr>
+      <tr><th>Most from one artist</th><td>6.7</td><td>2.0</td></tr>
+      <tr><th>Same songs on a second try</th><td>96.7%</td><td>77.3%</td></tr></tbody></table>
+    <p>Songs are linked by how people place them together in public playlists. Four models (EASE, RP3beta, ItemKNN and SASRec) and a Two-Tower network are distilled into 48 neighbours and one 64-number fingerprint per song. Your browser scores the full catalog, applies the discovery setting, then limits repeats by artist and album.</p>
+    <p>No Spotify data or API is used. Hindi and Marathi songs come from ${plural(m.n_regional_playlists || 0, "community playlist")}.</p>
+    <p>Previews and live lookups ask Apple's iTunes service for the song name. Covers may load from YouTube or Apple.</p>
+    <p><a href="https://github.com/atulpatildbz/vibe-engine/blob/main/docs/ste100_project_log.md" target="_blank" rel="noopener">Read the plain-English guide</a></p>`;
+}
+
+/* ---- Mixes */
+
+const MIX_COLORS = [["#c8571b", "#5d1d2c"], ["#12766f", "#123050"], ["#8a3a86", "#331a55"], ["#5c7a1e", "#17422f"], ["#2f62b5", "#241d5c"]];
+const SAMPLE_MIX = [
+  "Radiohead - Weird Fishes", "Tame Impala - Let It Happen", "Beach House - Space Song", "Mazzy Star - Fade Into You",
+  "Ajay-Atul - Khel Mandala", "Ajay-Atul - Jeev Rangla", "Bela Shende - Apsara Aali", "Avadhoot Gupte - Rani Majhya Malyamandi",
+  "Arijit Singh - Channa Mereya", "A.R. Rahman - Kun Faya Kun", "Anuv Jain - Baarishein", "Pritam - Tum Se Hi",
+  "Kendrick Lamar - Money Trees", "MF DOOM - Rapp Snitch Knishes", "Nujabes - Feather",
+  "Miles Davis - So What", "Dave Brubeck - Take Five", "Sade - Smooth Operator",
+];
+
+function buildMixes(indices, source, weights = new Map()) {
+  for (const id of [...LISTS.keys()]) if (id.startsWith("mix")) LISTS.delete(id);
+  STATE.mixes = {
+    source, indices, weights, stale: false,
+    cards: clusterSeedsIntoMixes(indices).map((c, n) => {
+      const anchors = planAnchors(c.items.map((i) => ({ i, w: weights.get(i) || 1 })), -1).anchors;
+      const items = recommendTracks(anchors, {
+        k: 15, theta: STATE.settings.theta, capArtist: STATE.settings.cap,
+        freshNoise: 0.1, rng: mulberry32(hashStr(today()) + n), // same mix all day, new one tomorrow
+      });
+      LISTS.set(`mix${n}`, { items, policy: { ...STATE.policy }, title: c.name });
+      return { ...c, id: `mix${n}` };
+    }).filter((c) => LISTS.get(c.id).items.length),
+  };
+  STATE.openMix = -1;
+}
+
+function renderMixes() {
+  if (!STATE.ready) return;
+  const hist = historyItems();
+  if (!STATE.mixes && hist.length >= 4) buildMixes(hist.map((h) => h.i), "history", new Map(hist.map((h) => [h.i, h.w])));
+  if (STATE.mixes?.stale) buildMixes(STATE.mixes.indices, STATE.mixes.source, STATE.mixes.weights);
+  if (!STATE.mixes) {
+    $("mixesBody").innerHTML = `
+      <div class="field-row" style="margin-top:20px"><a class="btn" href="#sync">Bring your listening</a>
+      <button class="btn quiet" type="button" data-act="sample-mix">Try a sample</button></div>
+      <p class="hint" style="margin-top:14px">${hist.length
+        ? `You have ${plural(hist.length, "song")} so far. Mixes need at least 4.`
+        : "Mixes need at least 4 songs. Likes you give here count too."}</p>`;
+    return;
+  }
+  const { cards, source } = STATE.mixes;
+  $("mixesBody").innerHTML = `
+    <p class="list-meta" style="align-items:center"><span>${source === "sample" ? "Sample taste: indie, hip-hop, jazz, Hindi and Marathi" : `From ${plural(hist.length, "song")} you play. New every day.`}</span>
+    ${source === "sample" ? `<a href="#sync" style="white-space:nowrap;min-height:44px;display:flex;align-items:center">Use yours</a>` : ""}</p>
+    <div class="mixes">${cards.map((c, n) => {
+      const [a, b] = MIX_COLORS[n % MIX_COLORS.length], items = LISTS.get(c.id).items, open = STATE.openMix === n;
+      return `<article class="mix"${open ? " data-open" : ""} style="--a:${a};--b:${b}">
+        <button class="mix-top" type="button" data-act="mix" data-n="${n}" aria-expanded="${open}">
+          ${grooves(meanVec(c.items), "print")}
+          <h2>${escapeHtml(c.name)}</h2><span class="who">${escapeHtml(c.artists.join(", "))}</span>
+          <span class="foot"><span>${plural(items.length, "song")}</span>${icon("chev")}</span>
+        </button>
+        ${open ? `<div class="mix-in"><div class="acts">
+          <button class="btn" type="button" data-act="play-list" data-list="${c.id}">${icon("play")}Play previews</button>
+          <button class="btn quiet" type="button" data-act="copy-list" data-list="${c.id}">${icon("copy")}Copy</button>
+          <button class="icon-btn" type="button" data-act="list-more" data-list="${c.id}" aria-label="Share or open this mix">${icon("more")}</button>
+        </div>${rowsHtml(items, c.id)}</div>` : ""}
+      </article>`;
+    }).join("")}</div>`;
+}
+
+/* ---- Sheets, toast */
+
+function openSheet(html) {
+  $("sheetBody").innerHTML = html;
+  if (!$("sheet").open) $("sheet").showModal();
+}
+const closeSheet = () => { if ($("sheet").open) $("sheet").close(); };
+const item = (act, ic, label, data = "") => `<button class="sheet-item" type="button" data-act="${act}" ${data}>${icon(ic)}${label}</button>`;
+
+function trackSheet(i, listId) {
+  const d = `data-i="${i}" data-list="${listId}"`;
+  const isSeed = STATE.seeds.some((s) => s.i === i);
+  openSheet(`
+    <div class="sheet-head"><span class="art">${artHtml(i, true)}</span><span class="txt"><b id="sheetTitle">${escapeHtml(T(i)[1])}</b><span>${escapeHtml(T(i)[0])}</span></span></div>
+    <a class="sheet-item" href="${escapeHtml(ytmUrl(i))}" target="_blank" rel="noopener">${icon("out")}${vidOf(i) ? "Open in YouTube Music" : "Find in YouTube Music"}</a>
+    ${item("start", "radio", "Start radio from this", d)}
+    ${STATE.mode === "seeds" && STATE.seeds.length && !isSeed ? item("add-seed", "plus", "Add to current radio", d) : ""}
+    ${item("artist", "search", "More from this artist", d)}
+    ${item("copy-song", "copy", "Copy song name", d)}`);
+}
+
+function listSheet(listId) {
+  const l = LISTS.get(listId);
+  if (!l) return;
+  const vids = l.items.map(vidOf).filter(Boolean).slice(0, 50), d = `data-list="${listId}"`;
+  openSheet(`
+    <div class="sheet-head"><span class="txt"><b id="sheetTitle">${escapeHtml(l.title)}</b><span>${plural(l.items.length, "song")}</span></span></div>
+    ${vids.length > 1 ? `<a class="sheet-item" href="https://www.youtube.com/watch_videos?video_ids=${vids.join(",")}" target="_blank" rel="noopener">${icon("out")}Play ${vids.length === l.items.length ? "all" : vids.length} on YouTube</a>` : ""}
+    ${item("copy-list", "copy", "Copy as text", d)}
+    ${navigator.share ? item("share-list", "share", "Share", d) : ""}
+    ${listId === "radio" ? item("start-over", "close", "Clear this radio") : ""}`);
+}
+
+let toastTimer;
+function toast(msg) {
+  $("toast").textContent = msg;
+  $("toast").classList.add("on");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 2200);
+}
+
+async function copyText(text, ok) {
+  try { await navigator.clipboard.writeText(text); toast(ok); return; } catch { /* fall through */ }
+  const ta = Object.assign(document.createElement("textarea"), { value: text, readOnly: true });
+  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  ($("sheet").open ? $("sheet") : document.body).append(ta);
+  ta.select();
+  let done = false;
+  try { done = document.execCommand("copy"); } catch { /* unsupported */ }
+  ta.remove();
+  toast(done ? ok : "Your browser blocked copying");
+}
+const listText = (id) => (LISTS.get(id)?.items || []).map((i, n) => `${n + 1}. ${songText(i)}`).join("\n");
+
+/* ---- Search dropdown */
+
+const Q = { live: 0 };
+function resRow(i) {
+  const [artist, title] = T(i), add = STATE.mode === "seeds" && STATE.seeds.length && !STATE.seeds.some((s) => s.i === i);
+  return `<div class="res"><button class="res-main" type="button" data-act="start" data-i="${i}"><span class="art">${artHtml(i)}</span>
+    <span class="txt"><b>${escapeHtml(title)}</b><span>${escapeHtml(artist)}</span></span></button>
+    ${add ? `<button class="icon-btn" type="button" data-act="add-seed" data-i="${i}" aria-label="Add ${escapeHtml(title)} to current radio">${icon("plus")}</button>` : ""}</div>`;
+}
+const liveRow = (title, sub) => `<div class="live"><button class="res-main" type="button" data-act="cold">${icon("search")}<span class="txt"><b>${title}</b><span>${sub}</span></span></button></div>`;
+
+function renderResults() {
+  const box = $("results"), q = $("q").value.trim();
+  Q.live++;
+  if (!STATE.ready || !q) { box.hidden = true; return; }
+  const { scene } = STATE.settings, { hits, others } = searchCatalog(q, { scene });
+  box.innerHTML = `
+    ${hits.map(resRow).join("")}
+    ${!hits.length ? `<p class="sub-h">No ${scene < 0 ? "" : `${sceneName(scene)} `}match in the catalog</p>` : ""}
+    ${others.length ? `<p class="sub-h">In other scenes</p>${others.map(resRow).join("")}` : ""}
+    ${q.length > 1 ? liveRow("Not listed? Look it up live", "Matches new songs by artist and mood") : ""}`;
+  box.scrollTop = 0;
+  box.hidden = false;
+}
+
+let coldHits = [];
+async function coldSearch() {
+  const q = $("q").value.trim(), box = $("results"), token = ++Q.live;
+  if (!q) return;
+  box.innerHTML = `<p class="sub-h">Looking on iTunes</p>`;
   try {
-    const q = encodeURIComponent(`${artist} ${title}`);
-    const r = await fetch(`https://itunes.apple.com/search?term=${q}&country=us&entity=song&limit=2`);
-    const d = await r.json();
-    const hit = (d.results || []).find(x => x.previewUrl);
-    const info = { url: hit ? hit.previewUrl : null, art: hit ? hit.artworkUrl100 : "" };
-    STATE.previewCache.set(trackIdx, info);
-    document.getElementById("npArt").src = info.art || "";
-    if (info.url) {
-      audio.src = info.url;
-      audio.play().catch(() => {});
-    } else {
-      audio.removeAttribute("src");
-      audio.load();
-    }
+    const order = STATE.settings.scene === 0 ? ["us", "in"] : ["in", "us"];
+    let r = await itunes(q, order[0], 3);
+    if (!r.length) r = await itunes(q, order[1], 3);
+    if (token !== Q.live) return;
+    coldHits = r.filter((h) => h.trackName && h.artistName);
+    box.innerHTML = coldHits.length
+      ? `<p class="sub-h">From iTunes. Which one?</p>${coldHits.map((h, n) => `<div class="res"><button class="res-main" type="button" data-act="cold-pick" data-n="${n}">
+          <span class="art">${h.artworkUrl100 ? imgTag(h.artworkUrl100, true) : ""}</span><span class="txt"><b>${escapeHtml(h.trackName)}</b><span>${escapeHtml(h.artistName)}</span></span></button></div>`).join("")}`
+      : `<p class="sub-h">iTunes has no match either. Check the spelling, or add the artist name.</p>`;
   } catch {
-    audio.removeAttribute("src");
+    if (token === Q.live) box.innerHTML = `<p class="sub-h">iTunes did not answer. It limits frequent lookups, so wait a minute.</p>${liveRow("Try again", "Search iTunes for this song")}`;
   }
 }
 
-function highlightPlaying() {
-  document.querySelectorAll(".track-row").forEach(row => {
-    row.classList.toggle("playing", Number(row.dataset.idx) === STATE.playingIdx);
+function closeSearch(clear = true) {
+  if (clear) $("q").value = "";
+  Q.live++;
+  $("results").hidden = true;
+  $("q").blur();
+}
+
+/* ------------------------------------------------------------------ 8. Import, events, boot */
+
+const SOURCES = { lb: "ListenBrainz", takeout: "YouTube Music history", paste: "Pasted songs", likes: "Liked here" };
+
+function saveHistory() {
+  if (!store.set(HISTORY_KEY, STATE.history)) toast("Storage is full or blocked, so this will not be remembered");
+  if (STATE.mixes?.source === "history" && currentTab() !== "mixes") STATE.mixes = null;
+  if (STATE.ready) renderSummary();
+}
+
+/** All sources merged: [{i, w}] by weight, w = log1p(plays). */
+function historyItems() {
+  const plays = new Map();
+  for (const src of Object.keys(SOURCES)) {
+    for (const [key, n] of STATE.history[src] || []) {
+      const i = STATE.byKey.get(key);
+      if (i !== undefined) plays.set(i, (plays.get(i) || 0) + n);
+    }
+  }
+  return [...plays].map(([i, n]) => ({ i, w: Math.log1p(n) })).sort((a, b) => b.w - a.w).slice(0, 150);
+}
+
+/** Per-mood recommendations dealt out in proportion, so one mood never drowns another. */
+function buildWeekly() {
+  const hist = historyItems(), { theta, cap, fresh, scene } = STATE.settings;
+  if (!hist.length) return [];
+  const w = new Map(hist.map((h) => [h.i, h.w])), target = sceneSpace(scene);
+  let clusters = clusterSeedsIntoMixes(hist.map((h) => h.i));
+  if (target >= 0) {
+    const near = clusters.filter((c) => c.items.some((i) => spaceOf(i) === target));
+    if (near.length) clusters = near;
+  }
+  const rng = mulberry32(STATE.noiseSeed);
+  const lanes = clusters.map((c) => ({
+    weight: c.weight, taken: 0,
+    recs: recommendTracks(planAnchors(c.items.map((i) => ({ i, w: w.get(i) })), scene).anchors, {
+      k: 30, theta, capArtist: cap, freshNoise: fresh ? FRESH_NOISE : 0, rng,
+      exclude: w.keys(), allow: scene < 0 ? null : (i) => langOf(i) === scene,
+    }),
+  }));
+  const out = [], seen = new Set(), perArtist = new Map();
+  while (out.length < 30) {
+    const lane = lanes.filter((l) => l.recs.length).sort((a, b) => (a.taken + 1) / a.weight - (b.taken + 1) / b.weight)[0];
+    if (!lane) break;
+    const i = lane.recs.shift(), a = STATE.canon[i];
+    if (seen.has(i) || (perArtist.get(a) || 0) >= cap) continue;
+    seen.add(i); perArtist.set(a, (perArtist.get(a) || 0) + 1);
+    lane.taken++; out.push(i);
+  }
+  return out;
+}
+
+/** plays: [{artist, title, vid, n}] -> stores the matches under a source, returns counts. */
+function importPlays(source, plays) {
+  const matched = new Map();
+  for (const p of plays) {
+    const i = matchSong(p);
+    if (i !== null) matched.set(i, (matched.get(i) || 0) + p.n);
+  }
+  STATE.history[source] = [...matched].sort((a, b) => b[1] - a[1]).slice(0, 300).map(([i, n]) => [songKey(i), n]);
+  saveHistory();
+  return matched.size;
+}
+
+function groupPlays(entries) {
+  const g = new Map();
+  for (const e of entries) {
+    const k = e.vid || `${fold(e.artist)}|${fold(e.title)}`, cur = g.get(k);
+    if (cur) cur.n++; else g.set(k, { ...e, n: 1 });
+  }
+  return [...g.values()];
+}
+
+function setStatus(id, msg, kind = "") {
+  $(id).textContent = msg;
+  $(id).className = `status-line ${kind}`;
+}
+
+function renderSummary() {
+  const n = historyItems().length;
+  if (!n) { $("syncSummary").innerHTML = ""; return; }
+  $("syncSummary").innerHTML = `<div class="summary"><p class="count">${plural(n, "song")} matched</p>
+    ${n < 3 ? `<p class="hint">Add a few more to unlock Discover Weekly.</p>` : `<div class="field-row">
+      <button class="btn" type="button" data-act="weekly">Generate Discover Weekly</button>
+      ${n >= 4 ? `<button class="btn quiet" type="button" data-act="daily">Build Daily Mixes</button>` : ""}</div>`}
+    <ul style="margin-top:16px">${Object.entries(SOURCES).filter(([s]) => STATE.history[s]?.length).map(([s, name]) =>
+      `<li><span>${name}: ${plural(STATE.history[s].length, "song")}</span><button type="button" data-act="forget" data-src="${s}" aria-label="Remove ${name}">Remove</button></li>`).join("")}</ul></div>`;
+}
+
+let lbBusy = false;
+async function syncListenBrainz(user, quiet = false) {
+  if (!user || lbBusy || !STATE.ready) return;
+  lbBusy = true;
+  $("lbBtn").disabled = true;
+  if (!quiet) setStatus("lbStatus", "Fetching your last 100 plays");
+  try {
+    const d = await fetchJson(`https://api.listenbrainz.org/1/user/${encodeURIComponent(user)}/listens?count=100`, 15000);
+    const plays = groupPlays((d.payload?.listens || []).map(({ track_metadata: t = {} }) => ({
+      artist: t.artist_name || "", title: t.track_name || "",
+      vid: (t.additional_info?.origin_url || "").match(/[?&]v=([\w-]{11})/)?.[1] || "",
+    })));
+    store.set(LB_USER_KEY, user);
+    if (!plays.length) { setStatus("lbStatus", `${user} has no plays yet. Play something with your scrobbler on, then sync again.`); return; }
+    const hit = importPlays("lb", plays);
+    setStatus("lbStatus", hit
+      ? `Matched ${hit} of ${plural(plays.length, "recent song")}. Syncs again each time you open the app.`
+      : `None of your ${plural(plays.length, "recent song")} are in the catalog yet.`, "good");
+  } catch (e) {
+    if (e.status === 404) setStatus("lbStatus", `ListenBrainz has no user called ${user}. Check the spelling.`, "bad");
+    else if (!quiet) setStatus("lbStatus", "ListenBrainz did not answer. Check your connection and sync again.", "bad");
+  } finally { lbBusy = false; $("lbBtn").disabled = false; }
+}
+
+async function importTakeout(file) {
+  if (!STATE.ready) { setStatus("tkStatus", "The songs are still loading. Choose the file again in a moment.", "bad"); return; }
+  $("tkBtnText").textContent = "Reading file";
+  setStatus("tkStatus", "");
+  await sleep(30); // let the label paint before a long parse
+  try {
+    const text = await file.text();
+    if (/^\s*<(!doctype|html)/i.test(text)) {
+      setStatus("tkStatus", "This is the HTML version. Export again with History set to JSON.", "bad");
+      return;
+    }
+    let rows;
+    try { rows = JSON.parse(text); } catch { rows = null; }
+    if (!Array.isArray(rows)) { setStatus("tkStatus", "This is not a watch history file. Look for watch-history.json inside the zip.", "bad"); return; }
+    const plays = groupPlays(rows
+      .filter((r) => r && r.title && r.titleUrl && (r.header === "YouTube Music" || r.titleUrl.includes("music.youtube.com")))
+      .map((r) => ({
+        title: r.title.replace(/^Watched\s+/, ""),
+        artist: (r.subtitles?.[0]?.name || "").replace(/\s+-\s+Topic$/, ""),
+        vid: r.titleUrl.match(/[?&]v=([\w-]{11})/)?.[1] || "",
+      })));
+    if (!plays.length) { setStatus("tkStatus", "No YouTube Music plays in this file. Check that the export was from the account you listen with.", "bad"); return; }
+    const total = plays.reduce((s, p) => s + p.n, 0), hit = importPlays("takeout", plays);
+    setStatus("tkStatus", `Read ${plural(total, "play")} of ${plural(plays.length, "song")}. ${hit.toLocaleString()} are in the catalog.`, "good");
+    if (hit) scrollTo({ top: 0, behavior: "smooth" });
+  } catch { setStatus("tkStatus", "The file could not be read. If it is very large, try on a computer.", "bad"); }
+  finally { $("tkBtnText").textContent = "Choose watch-history.json"; }
+}
+
+async function importPaste() {
+  if (!STATE.ready) return;
+  const lines = [...new Set($("pasteBox").value.split(/\n+/).map((s) => s.trim()).filter(Boolean))].slice(0, 300);
+  if (!lines.length) { setStatus("pasteStatus", "Paste at least one song first.", "bad"); return; }
+  setStatus("pasteStatus", "Matching");
+  const found = new Set(), missed = [];
+  for (const l of lines) { const i = await matchLine(l); if (i !== null) found.add(i); else missed.push(l); }
+  STATE.history.paste = [...found].map((i) => [songKey(i), 2]);
+  saveHistory();
+  setStatus("pasteStatus", `Matched ${found.size} of ${lines.length}.${missed.length ? ` Not found: ${missed.slice(0, 3).join("; ")}${missed.length > 3 ? ` and ${missed.length - 3} more` : ""}.` : ""}`, found.size ? "good" : "bad");
+  if (found.size) scrollTo({ top: 0, behavior: "smooth" });
+}
+
+/* ---- Seeds + settings */
+
+function saveSeeds() {
+  store.set(SEEDS_KEY, {
+    mode: STATE.mode,
+    seeds: STATE.seeds.map((s) => (s.t === "track" ? { t: "track", key: songKey(s.i) } : { ...s, anchors: s.anchors.map(songKey) })),
   });
 }
+function restoreSeeds() {
+  const saved = store.get(SEEDS_KEY);
+  if (!saved) return;
+  const at = (k) => STATE.byKey.get(k);
+  STATE.seeds = (saved.seeds || []).flatMap((s) => {
+    if (s.t === "track") return at(s.key) === undefined ? [] : [{ t: "track", i: at(s.key) }];
+    const anchors = (s.anchors || []).map(at).filter((i) => i !== undefined);
+    return anchors.length ? [{ ...s, anchors }] : [];
+  });
+  STATE.mode = saved.mode === "weekly" && historyItems().length >= 3 ? "weekly" : "seeds";
+}
 
-window.vibeFeedback = function (evt, reward) {
-  if (STATE.playingIdx < 0) return;
-  const tr = STATE.catalog[STATE.playingIdx];
-  bandit.update(STATE.lastArm, reward, STATE.lastProp, { artist: tr[0], title: tr[1], evt });
-  renderBanditPanel();
-  if (evt === "skip" && STATE.queue.length) {
-    const pos = STATE.queue.indexOf(STATE.playingIdx);
-    if (pos >= 0 && pos + 1 < STATE.queue.length) playPreview(STATE.queue[pos + 1]);
+function startRadio(seeds) {
+  STATE.mode = "seeds";
+  STATE.seeds = seeds;
+  STATE.noiseSeed = (Math.random() * 1e9) | 0;
+  saveSeeds();
+  runRadio();
+  goTab("radio");
+  scrollTo({ top: 0 });
+}
+
+let retuneTimer;
+function setTheta(v, policy) {
+  STATE.settings.theta = clamp(Math.round(v * 100) / 100, 0, 1);
+  STATE.policy = policy || { arm: nearestArm(v), prop: 1, by: "manual" };
+  settingsChanged();
+}
+function settingsChanged() {
+  saveSettings();
+  if (STATE.mixes) STATE.mixes.stale = true;
+  renderTuneDial();
+  renderBandit();
+  clearTimeout(retuneTimer);
+  retuneTimer = setTimeout(runRadio, 90);
+}
+
+/* ---- Tabs (hash based, so the phone's back gesture works) */
+
+const TABS = ["radio", "mixes", "sync", "tune"];
+const scrolls = {};
+let tab = "";
+const currentTab = () => tab;
+function goTab(name) { if (tab !== name) location.hash = name; }
+function showTab() {
+  const next = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "radio";
+  if (next === tab) return;
+  if (tab) scrolls[tab] = scrollY;
+  tab = next;
+  closeSheet();
+  for (const t of TABS) {
+    $(`view-${t}`).hidden = t !== tab;
+    const a = document.querySelector(`nav [data-tab="${t}"]`);
+    if (t === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   }
+  if (tab === "mixes") renderMixes();
+  if (tab === "sync" && STATE.ready) renderSummary();
+  scrollTo(0, scrolls[tab] || 0);
+}
+
+/* ---- One click handler for the whole app */
+
+const ACTIONS = {
+  reload: () => { renderSkeleton(); loadModel(); },
+  play: (el) => {
+    const row = el.closest(".tr"), i = Number(row.dataset.i);
+    if (P.i === i && P.listId === row.dataset.list && P.status !== "none") togglePlay();
+    else playTrack(i, row.dataset.list);
+  },
+  more: (el) => { const row = el.closest(".tr"); trackSheet(Number(row.dataset.i), row.dataset.list); },
+  toggle: togglePlay,
+  skip: () => { if (P.live) feedback("skip", -0.5); nextTrack(); },
+  like: () => setLike(!isLiked(P.i)),
+  start: (el) => { closeSheet(); closeSearch(); startRadio([{ t: "track", i: Number(el.dataset.i) }]); },
+  "add-seed": (el) => {
+    closeSheet(); closeSearch();
+    STATE.seeds.push({ t: "track", i: Number(el.dataset.i) });
+    saveSeeds(); runRadio(); goTab("radio");
+    toast("Added to this radio");
+  },
+  "drop-seed": (el) => { STATE.seeds.splice(Number(el.dataset.n), 1); saveSeeds(); runRadio(); },
+  "start-over": () => { closeSheet(); STATE.seeds = []; STATE.mode = "seeds"; saveSeeds(); runRadio(); scrollTo({ top: 0 }); },
+  reshuffle: () => {
+    if (!STATE.settings.fresh) { toast("Turn on Fresh picks in Tune to vary the list"); return; }
+    STATE.noiseSeed = (Math.random() * 1e9) | 0;
+    runRadio();
+    toast("New picks ready");
+  },
+  "play-list": (el) => { const l = LISTS.get(el.dataset.list); if (l?.items.length) playTrack(l.items[0], el.dataset.list); },
+  "list-more": (el) => listSheet(el.dataset.list),
+  "copy-list": async (el) => { await copyText(listText(el.dataset.list), "List copied"); closeSheet(); },
+  "copy-song": async (el) => { await copyText(songText(Number(el.dataset.i)), "Song name copied"); closeSheet(); },
+  "share-list": (el) => { navigator.share({ title: LISTS.get(el.dataset.list).title, text: listText(el.dataset.list) }).catch(() => {}); closeSheet(); },
+  artist: (el) => {
+    closeSheet(); goTab("radio"); scrollTo({ top: 0 });
+    STATE.settings.scene = -1; settingsChanged(); renderPills();
+    $("q").value = T(Number(el.dataset.i))[0];
+    setTimeout(renderResults, 30);
+  },
+  cold: coldSearch,
+  "cold-pick": (el) => {
+    const h = coldHits[Number(el.dataset.n)];
+    if (!h) return;
+    const known = matchSong({ artist: h.artistName, title: h.trackName });
+    closeSearch();
+    startRadio([known !== null ? { t: "track", i: known } : coldStartSeed(h)]);
+    if (known !== null) toast("Found it in the catalog");
+  },
+  scene: (el) => {
+    STATE.settings.scene = Number(el.dataset.v);
+    renderPills(); saveSettings(); runRadio();
+    if (!$("results").hidden) renderResults();
+  },
+  theta: (el) => setTheta(Number(el.dataset.v)),
+  cap: (el) => { STATE.settings.cap = clamp(STATE.settings.cap + Number(el.dataset.d), 1, 5); settingsChanged(); },
+  "bandit-pick": () => {
+    const pick = bandit.choose();
+    setTheta(ARMS[pick.arm].theta, { arm: pick.arm, prop: pick.propensity, by: "bandit" });
+    toast(`Bandit picked ${ARMS[pick.arm].name}`);
+  },
+  "bandit-export": () => {
+    const log = store.raw(BANDIT_LOG_KEY);
+    if (!log) { toast("Nothing logged yet. Like or skip a preview first."); return; }
+    const url = URL.createObjectURL(new Blob([log], { type: "application/x-ndjson" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: "vibeengine_bandit_propensity_log.jsonl" });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  },
+  "bandit-reset": (el) => {
+    if (el.dataset.sure) { bandit.reset(); renderBandit(); toast("Bandit reset"); }
+    else { el.dataset.sure = 1; el.textContent = "Tap again to reset"; setTimeout(() => { delete el.dataset.sure; el.textContent = "Reset"; }, 3000); return; }
+    delete el.dataset.sure; el.textContent = "Reset";
+  },
+  mix: (el) => {
+    const n = Number(el.dataset.n);
+    STATE.openMix = STATE.openMix === n ? -1 : n;
+    renderMixes();
+    const b = document.querySelector(`[data-act="mix"][data-n="${n}"]`);
+    b?.focus({ preventScroll: true });
+    if (STATE.openMix === n) b?.scrollIntoView({ block: "start", behavior: "smooth" });
+  },
+  "sample-mix": async () => {
+    const hits = (await Promise.all(SAMPLE_MIX.map(matchLine))).filter((i) => i !== null);
+    buildMixes([...new Set(hits)], "sample");
+    renderMixes();
+  },
+  weekly: () => { STATE.mode = "weekly"; STATE.noiseSeed = (Math.random() * 1e9) | 0; saveSeeds(); runRadio(); goTab("radio"); scrolls.radio = 0; },
+  daily: () => { STATE.mixes = null; scrolls.mixes = 0; goTab("mixes"); },
+  forget: (el) => {
+    const src = el.dataset.src;
+    STATE.history[src] = [];
+    if (src === "lb") { store.del(LB_USER_KEY); $("lbUser").value = ""; }
+    setStatus({ lb: "lbStatus", takeout: "tkStatus" }[src] || "pasteStatus", "");
+    if (STATE.mixes?.source === "history") STATE.mixes = null;
+    saveHistory();
+    toast(`${SOURCES[src]} removed`);
+  },
+  "paste-match": importPaste,
+  "paste-clip": async () => {
+    try {
+      const t = await navigator.clipboard.readText();
+      if (!t.trim()) { toast("Clipboard is empty"); return; }
+      const box = $("pasteBox");
+      box.value = (box.value.trim() ? `${box.value.trim()}\n` : "") + t.trim();
+      importPaste();
+    } catch { toast("Long-press the box and choose Paste"); $("pasteBox").focus(); }
+  },
 };
 
-// --- UI Rendering ---
-function addSeed(idx) {
-  if (STATE.seeds.includes(idx)) return;
-  STATE.seeds.push(idx);
-  renderSeedChips();
-}
-
-function removeSeed(idx) {
-  STATE.seeds = STATE.seeds.filter(x => x !== idx);
-  renderSeedChips();
-}
-
-function renderSeedChips() {
-  const el = document.getElementById("seedChips");
-  el.innerHTML = STATE.seeds.map(i => {
-    const tr = STATE.catalog[i];
-    return `<span class="chip seed" data-rm="${i}">${escapeHtml(tr[0])} — ${escapeHtml(tr[1])} <span class="x">×</span></span>`;
-  }).join("");
-  el.querySelectorAll("[data-rm]").forEach(n => {
-    n.onclick = () => removeSeed(Number(n.dataset.rm));
-  });
-}
-
-function renderPresets() {
-  const el = document.getElementById("presetChips");
-  el.innerHTML = PRESETS.map(([a, t], i) =>
-    `<span class="chip" data-preset="${i}">${escapeHtml(a)} — ${escapeHtml(t)}</span>`
-  ).join("");
-  el.querySelectorAll("[data-preset]").forEach(n => {
-    n.onclick = () => {
-      const [a, t] = PRESETS[Number(n.dataset.preset)];
-      const idx = resolveQuery(`${a} ${t}`);
-      if (idx !== null) {
-        STATE.seeds = [idx];
-        renderSeedChips();
-        runRadio();
-      }
-    };
-  });
-}
-
-function renderTrackRow(idx, rank) {
-  const tr = STATE.catalog[idx];
-  const nov = (tr[5] / 100).toFixed(2);
-  const ytmUrl = `https://music.youtube.com/search?q=${encodeURIComponent(tr[0] + " " + tr[1])}`;
-  const deepCls = Number(nov) >= 14.5 ? "badge deep" : "badge";
-  return `
-    <div class="track-row" data-idx="${idx}">
-      <div class="tr-num">${rank}</div>
-      <div class="tr-main">
-        <div class="tr-title">${escapeHtml(tr[1])}</div>
-        <div class="tr-sub">${escapeHtml(tr[0])} ${tr[2] ? "• " + escapeHtml(tr[2]) : ""}</div>
-      </div>
-      <div class="tr-actions">
-        <span class="${deepCls} hide-sm">${nov} bits</span>
-        <button class="btn sm sec" data-play="${idx}">▶ 30s</button>
-        <a class="btn sm sec" href="${ytmUrl}" target="_blank" rel="noopener">YTM ↗</a>
-        <button class="btn sm sec hide-sm" data-addseed="${idx}" title="Add as seed">+ Seed</button>
-      </div>
-    </div>`;
-}
-
-function bindTrackActions(container) {
-  container.querySelectorAll("[data-play]").forEach(b => {
-    b.onclick = () => playPreview(Number(b.dataset.play));
-  });
-  container.querySelectorAll("[data-addseed]").forEach(b => {
-    b.onclick = () => {
-      addSeed(Number(b.dataset.addseed));
-      runRadio();
-    };
-  });
-}
-
-function runRadio() {
-  if (!STATE.ready || !STATE.seeds.length) return;
-  const t0 = performance.now();
-  const theta = Number(document.getElementById("thetaSlider").value);
-  const capArtist = Number(document.getElementById("capSlider").value);
-  const freshNoise = Number(document.getElementById("freshSlider").value);
-
-  const recs = recommendTracks(STATE.seeds, { k: 25, theta, capArtist, freshNoise });
-  const ms = (performance.now() - t0).toFixed(1);
-  STATE.queue = recs;
-
-  const uniqArts = new Set(recs.map(i => STATE.catalog[i][3])).size;
-  const meanNov = recs.reduce((s, i) => s + STATE.catalog[i][5] / 100, 0) / Math.max(recs.length, 1);
-
-  document.getElementById("radioOutCard").classList.remove("hidden");
-  document.getElementById("radioStats").innerHTML = `
-    <span><strong>${recs.length}</strong> tracks in <strong>${ms} ms</strong></span>
-    <span>Unique artists: <strong>${uniqArts}/${recs.length}</strong> (${Math.round(100 * uniqArts / recs.length)}%)</span>
-    <span>Avg novelty: <strong>${meanNov.toFixed(2)} bits</strong></span>
-    <span>Discovery θ: <strong>${theta.toFixed(2)}</strong></span>
-  `;
-
-  const list = document.getElementById("radioList");
-  list.innerHTML = recs.map((idx, i) => renderTrackRow(idx, i + 1)).join("");
-  bindTrackActions(list);
-  highlightPlaying();
-}
-
-function renderBanditPanel() {
-  const el = document.getElementById("banditArms");
-  const w = bandit.meanWeights();
-  el.innerHTML = ARMS.map((arm, i) => {
-    const phi = bandit.armFeatures(i);
-    const est = phi.reduce((acc, v, j) => acc + v * w[j], 0);
-    const cls = i === STATE.lastArm ? "arm-box chosen" : "arm-box";
-    return `
-      <div class="${cls}">
-        <div class="arm-title">${arm.name} (θ = ${arm.theta})</div>
-        <div class="arm-val">${arm.desc}</div>
-        <div class="arm-val" style="margin-top:6px;color:var(--text)">Est. reward: <strong>${est >= 0 ? "+" : ""}${est.toFixed(3)}</strong></div>
-      </div>`;
-  }).join("");
-  document.getElementById("banditLogSummary").textContent =
-    `Events logged: ${bandit.nEvents} | Recent skip rate: ${(100 * bandit.recentSkipRate).toFixed(0)}% | Last arm propensity: ${(100 * STATE.lastProp).toFixed(1)}%`;
-}
-
-// --- Event Listeners ---
-document.addEventListener("DOMContentLoaded", () => {
-  // Tabs
-  document.querySelectorAll(".tab").forEach(btn => {
-    btn.onclick = () => {
-      document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
-      btn.classList.add("active");
-      ["radio", "mixes", "bandit", "about"].forEach(id => {
-        document.getElementById("tab-" + id).classList.toggle("hidden", btn.dataset.tab !== id);
-      });
-    };
-  });
-
-  // Search autocomplete
-  const inp = document.getElementById("searchInput");
-  const drop = document.getElementById("searchDrop");
-  inp.oninput = () => {
-    if (!STATE.ready) return;
-    const hits = searchCatalog(inp.value, 10);
-    if (!hits.length) { drop.classList.remove("open"); return; }
-    drop.innerHTML = hits.map(i => {
-      const tr = STATE.catalog[i];
-      return `<div class="drop-item" data-pick="${i}">
-        <span><strong>${escapeHtml(tr[0])}</strong> — ${escapeHtml(tr[1])}</span>
-        <span class="drop-meta">${tr[4]} pl • ${(tr[5] / 100).toFixed(1)}b</span>
-      </div>`;
-    }).join("");
-    drop.classList.add("open");
-    drop.querySelectorAll("[data-pick]").forEach(n => {
-      n.onclick = () => {
-        addSeed(Number(n.dataset.pick));
-        inp.value = "";
-        drop.classList.remove("open");
-        runRadio();
-      };
-    });
-  };
-  document.addEventListener("click", (e) => {
-    if (!e.target.closest(".search-wrap")) drop.classList.remove("open");
-  });
-
-  // Sliders
-  const thetaSl = document.getElementById("thetaSlider");
-  thetaSl.oninput = () => {
-    const v = Number(thetaSl.value);
-    const lbl = v < 0.25 ? "Familiar" : v < 0.65 ? "Balanced" : "Deep Cuts";
-    document.getElementById("thetaVal").textContent = `${v.toFixed(2)} • ${lbl}`;
-  };
-  document.getElementById("capSlider").oninput = (e) => {
-    document.getElementById("capVal").textContent = e.target.value;
-  };
-  document.getElementById("freshSlider").oninput = (e) => {
-    const v = Number(e.target.value);
-    document.getElementById("freshVal").textContent = v === 0 ? "Off (deterministic)" : `On (${v.toFixed(2)})`;
-  };
-
-  // Radio buttons
-  document.getElementById("genBtn").onclick = runRadio;
-  document.getElementById("clearSeedsBtn").onclick = () => {
-    STATE.seeds = [];
-    renderSeedChips();
-    document.getElementById("radioOutCard").classList.add("hidden");
-  };
-  document.getElementById("copyBtn").onclick = () => {
-    if (!STATE.queue.length) return;
-    const text = STATE.queue.map((i, r) => `${r + 1}. ${STATE.catalog[i][0]} — ${STATE.catalog[i][1]}`).join("\n");
-    navigator.clipboard.writeText(text).then(() => {
-      const b = document.getElementById("copyBtn");
-      b.textContent = "Copied!";
-      setTimeout(() => (b.textContent = "Copy Queue"), 1400);
-    });
-  };
-
-  const triggerBandit = () => {
-    const pick = bandit.choose();
-    STATE.lastArm = pick.arm;
-    STATE.lastProp = pick.propensity;
-    thetaSl.value = ARMS[pick.arm].theta;
-    thetaSl.oninput();
-    renderBanditPanel();
-    runRadio();
-  };
-  document.getElementById("banditPickBtn").onclick = triggerBandit;
-  document.getElementById("banditSampleBtn").onclick = () => {
-    triggerBandit();
-    document.querySelector('[data-tab="radio"]').click();
-  };
-  document.getElementById("banditResetBtn").onclick = () => {
-    bandit.reset();
-    renderBanditPanel();
-  };
-  document.getElementById("banditExportBtn").onclick = () => {
-    const log = localStorage.getItem(BANDIT_LOG_KEY) || "";
-    const blob = new Blob([log], { type: "application/x-ndjson" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "vibeengine_bandit_propensity_log.jsonl";
-    a.click();
-  };
-
-  // Auto-log completion when 30s preview finishes playing
-  document.getElementById("audioPlayer").addEventListener("ended", () => {
-    if (STATE.playingIdx >= 0) window.vibeFeedback("complete", 0.6);
-  });
-
-  // Daily Mixes
-  document.getElementById("loadSampleMixBtn").onclick = () => {
-    document.getElementById("mixPaste").value = SAMPLE_MIX.join("\n");
-    document.getElementById("runMixBtn").click();
-  };
-  document.getElementById("runMixBtn").onclick = () => {
-    if (!STATE.ready) return;
-    const lines = document.getElementById("mixPaste").value
-      .split("\n")
-      .map(s => s.trim())
-      .filter(Boolean);
-    const matched = [];
-    const seen = new Set();
-    for (const ln of lines) {
-      const idx = resolveQuery(ln);
-      if (idx !== null && !seen.has(idx)) { seen.add(idx); matched.push(idx); }
-    }
-    document.getElementById("mixStatus").textContent =
-      `Matched ${matched.length}/${lines.length} songs in 30k catalog.`;
-    if (matched.length < 4) return;
-
-    const clusters = clusterSeedsIntoMixes(matched);
-    const grid = document.getElementById("mixGrid");
-    grid.innerHTML = clusters.map((cl, ci) => {
-      const recs = recommendTracks(cl.items, { k: 10, theta: 0.45, capArtist: 2, freshNoise: 0.1 });
-      const seedNames = cl.items.slice(0, 4).map(i => `${STATE.catalog[i][0]} — ${STATE.catalog[i][1]}`).join(", ");
-      return `
-        <div class="mix-card">
-          <h4>Daily Mix ${ci + 1}: ${escapeHtml(cl.name)} (${Math.round(cl.weight * 100)}%)</h4>
-          <div class="mix-seeds">Seeds: ${escapeHtml(seedNames)}${cl.items.length > 4 ? "…" : ""}</div>
-          <div class="track-list">${recs.map((idx, r) => renderTrackRow(idx, r + 1)).join("")}</div>
-        </div>`;
-    }).join("");
-    bindTrackActions(grid);
-  };
-
-  loadModel();
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-act]");
+  if (el && !el.disabled) { if (STATE.ready || el.dataset.act === "reload") ACTIONS[el.dataset.act]?.(el); return; }
+  if (e.target === $("sheet")) closeSheet();
+  if (!e.target.closest("#searchBox")) $("results").hidden = true;
 });
+
+let searchTimer;
+$("q").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(renderResults, 70); });
+$("q").addEventListener("focus", () => { if ($("q").value.trim()) renderResults(); });
+$("q").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeSearch(false);
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  clearTimeout(searchTimer);
+  if (!STATE.ready) return;
+  renderResults();
+  $("results").querySelector('[data-act="start"], [data-act="cold"]')?.click();
+});
+$("theta").addEventListener("input", (e) => setTheta(Number(e.target.value)));
+$("theta").addEventListener("pointerdown", () => $("tuneDial").classList.add("dragging"));
+for (const ev of ["pointerup", "pointercancel"]) addEventListener(ev, () => $("tuneDial").classList.remove("dragging"));
+for (const id of ["fresh", "blend"]) $(id).addEventListener("change", (e) => { STATE.settings[id] = e.target.checked; settingsChanged(); });
+$("lbForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const user = $("lbUser").value.trim().replace(/^.*\/user\//, "").replace(/\/.*$/, "");
+  if (!user) { setStatus("lbStatus", "Enter your ListenBrainz username first.", "bad"); return; }
+  $("lbUser").blur();
+  if (STATE.ready) syncListenBrainz(user); else setStatus("lbStatus", "The songs are still loading. Try again in a moment.");
+});
+$("tkFile").addEventListener("change", (e) => {
+  const f = e.target.files[0];
+  if (f) importTakeout(f).then(() => { e.target.value = ""; });
+});
+addEventListener("hashchange", showTab);
+if ("mediaSession" in navigator) {
+  for (const [a, fn] of [["play", togglePlay], ["pause", togglePlay], ["nexttrack", () => ACTIONS.skip()]]) {
+    try { navigator.mediaSession.setActionHandler(a, fn); } catch { /* action not supported */ }
+  }
+}
+
+function renderSkeleton() {
+  $("radioBody").innerHTML = `<div class="start"><h1>Pick a song to start a radio</h1><div class="tiles">${'<div class="tile ghost"><span class="art"></span></div>'.repeat(8)}</div></div>`;
+}
+
+function onReady() {
+  if (STATE.settings.scene > 0 && !STATE.langCount[STATE.settings.scene]) STATE.settings.scene = -1;
+  $("q").placeholder = "Song or artist";
+  restoreSeeds();
+  renderPills();
+  runRadio();
+  renderBandit();
+  renderAbout();
+  renderSummary();
+  if (tab === "mixes") renderMixes();
+  if ($("q").value.trim()) renderResults();
+  const user = store.get(LB_USER_KEY);
+  if (user) { $("lbUser").value = user; syncListenBrainz(user, true); }
+}
+
+renderSkeleton();
+renderPills();
+renderTuneDial();
+renderBandit();
+showTab();
+loadModel();
