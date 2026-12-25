@@ -12,7 +12,7 @@
   <meta name="description" content="NextTrack — song radio, daily mixes and discovery across Global, Hindi and Marathi music. Runs entirely in your browser." />
   <title>NextTrack</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23191c24'/%3E%3Cpath d='M6 21v-5M11 21v-9M16 21v-6M21 21v-11M26 21v-4' stroke='%23f6ad49' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M18.5 6v20' stroke='%23ff5a3c' stroke-width='2'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="style.css?v=4" />
+  <link rel="stylesheet" href="style.css?v=5" />
 </head>
 <body>
 
@@ -137,6 +137,7 @@
         <input id="theta" type="range" min="0" max="1" step="0.05" value="0.45" />
       </div>
       <div class="dial-labels"><button type="button" data-act="theta" data-v="0.1">Familiar</button><button type="button" data-act="theta" data-v="0.45">Balanced</button><button type="button" data-act="theta" data-v="0.85">Deep cuts</button></div>
+      <p id="thetaHelp" class="hint" style="margin:8px 0 0;font-size:12px">Mixes recognizable favorites with lesser-known gems.</p>
     </div>
     <p id="tuneReadout" class="readout"></p>
 
@@ -211,6 +212,6 @@
 <audio id="audio" preload="auto" playsinline></audio>
 
 <noscript><p style="padding:24px">NextTrack runs entirely in your browser and needs JavaScript turned on.</p></noscript>
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 </body>
 </html>

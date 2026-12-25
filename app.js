@@ -1130,6 +1130,11 @@ function renderPills() {
 }
 
 const thetaWord = (t) => (t < 0.25 ? "Familiar" : t < 0.65 ? "Balanced" : "Deep cuts");
+const thetaExplain = (t) => (
+  t < 0.25 ? "Sticks to popular, well-known hits closely matching your song(s)."
+    : t < 0.65 ? "Mixes recognizable favorites with lesser-known gems."
+    : "Pushes down mainstream hits to dig up rare, underrated tracks."
+);
 const stationMarks = (items) => items.map((i) => `<i data-i="${i}" class="${P.i === i ? "on" : ""}" style="left:${(rarity(i) * 100).toFixed(1)}%"></i>`).join("");
 
 function seedTitle() {
@@ -1214,6 +1219,7 @@ function renderTuneDial() {
   $("theta").setAttribute("aria-valuetext", `${thetaWord(theta)}, ${theta.toFixed(2)}`);
   $("thetaName").textContent = thetaWord(theta);
   $("thetaNum").textContent = `θ ${theta.toFixed(2)}`;
+  if ($("thetaHelp")) $("thetaHelp").textContent = thetaExplain(theta);
   document.querySelector("#tuneDial .dial-needle").style.left = `${theta * 100}%`;
   $("capVal").textContent = cap;
   document.querySelector('[data-act="cap"][data-d="-1"]').disabled = cap <= 1;
@@ -1227,10 +1233,11 @@ function renderTuneDial() {
     const m = box.children[n];
     m.dataset.i = i; m.style.left = `${(rarity(i) * 100).toFixed(1)}%`; m.classList.toggle("on", P.i === i);
   });
-  if (!items.length) { $("tuneReadout").textContent = "Start a radio and its songs appear on this dial, common on the left, rare on the right."; return; }
+  if (!items.length) { $("tuneReadout").textContent = "Start a radio and each recommended track appears as a mark on this dial — popular hits on the left, rare gems on the right."; return; }
   const artists = new Set(items.map((i) => STATE.canon[i])).size;
   const nov = items.reduce((s, i) => s + T(i)[5] / 100, 0) / items.length;
-  $("tuneReadout").innerHTML = `Each mark is a song in <b>${escapeHtml(seedTitle().title)}</b>, rarer to the right. <b>${artists}</b> artists in <b>${items.length}</b> songs, average rarity <b>${nov.toFixed(1)}</b> bits.`;
+  const srcLabel = STATE.mode === "weekly" ? "your <b>Discover Weekly</b>" : `your radio based on <b>${escapeHtml(seedTitle().title)}</b>`;
+  $("tuneReadout").innerHTML = `Each mark is a recommended track in ${srcLabel} (left = popular hits, right = hidden gems). <b>${artists}</b> artists across <b>${items.length}</b> tracks, avg rarity <b>${nov.toFixed(1)}</b> bits.`;
 }
 
 function renderBandit() {
