@@ -577,7 +577,7 @@ function buildList(anchors, k, extra = {}) {
   };
   const plan = planAnchors(anchors, scene);
   const main = recommendTracks(plan.anchors, { ...base, k, allow: scene < 0 ? null : (i) => langOf(i) === scene });
-  if (!blend || !anchors.length) return { items: main, plan };
+  if (!blend || scene >= 0 || !anchors.length) return { items: main, plan };
 
   const home = scene < 0 ? new Set(anchors.map((a) => langOf(a.i))) : new Set([scene]);
   const others = [0, 1, 2].filter((l) => !home.has(l) && STATE.langCount[l] > 20);
@@ -1836,7 +1836,12 @@ const ACTIONS = {
     if (known !== null) toast("Found it in the catalog");
   },
   scene: (el) => {
-    STATE.settings.scene = Number(el.dataset.v);
+    const sc = Number(el.dataset.v);
+    STATE.settings.scene = sc;
+    if (sc >= 0 && STATE.settings.blend) {
+      STATE.settings.blend = false;
+      if ($("blend")) $("blend").checked = false;
+    }
     renderPills(); saveSettings(); runRadio();
     if (!$("results").hidden) renderResults();
   },
@@ -1943,7 +1948,14 @@ $("q").addEventListener("keydown", (e) => {
 $("theta").addEventListener("input", (e) => setTheta(Number(e.target.value)));
 $("theta").addEventListener("pointerdown", () => $("tuneDial").classList.add("dragging"));
 for (const ev of ["pointerup", "pointercancel"]) addEventListener(ev, () => $("tuneDial").classList.remove("dragging"));
-for (const id of ["fresh", "blend"]) $(id).addEventListener("change", (e) => { STATE.settings[id] = e.target.checked; settingsChanged(); });
+for (const id of ["fresh", "blend"]) $(id).addEventListener("change", (e) => {
+  STATE.settings[id] = e.target.checked;
+  if (id === "blend" && e.target.checked && STATE.settings.scene >= 0) {
+    STATE.settings.scene = -1;
+    renderPills();
+  }
+  settingsChanged();
+});
 $("lbForm").addEventListener("submit", (e) => {
   e.preventDefault();
   const user = $("lbUser").value.trim().replace(/^.*\/user\//, "").replace(/\/.*$/, "");
