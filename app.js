@@ -1,5 +1,5 @@
 /**
- * VibeEngine browser runtime. Static files only: no backend, no build step.
+ * NextTrack browser runtime. Static files only: no backend, no build step.
  *
  *  1. Utilities + storage          5. Matching (search, history, cold start)
  *  2. LinTS contextual bandit      6. Playback (iTunes 30 s previews)
@@ -987,7 +987,7 @@ function renderPlayer() {
   if ("mediaSession" in navigator && window.MediaMetadata) {
     const art = PREVIEWS.get(P.i)?.art;
     navigator.mediaSession.metadata = new MediaMetadata({
-      title, artist, album: "VibeEngine preview",
+      title, artist, album: "NextTrack preview",
       artwork: art ? [{ src: art.replace("100x100", "512x512"), sizes: "512x512", type: "image/jpeg" }] : [],
     });
   }
@@ -1266,7 +1266,7 @@ function renderAbout() {
     <p>Songs are linked by how people place them together in public playlists. Four models (EASE, RP3beta, ItemKNN and SASRec) and a Two-Tower network are distilled into 48 neighbours and one 64-number fingerprint per song. Your browser scores the full catalog, applies the discovery setting, then limits repeats by artist and album.</p>
     <p>No Spotify data or API is used. Hindi and Marathi songs come from ${plural(m.n_regional_playlists || 0, "community playlist")}.</p>
     <p>Previews and live lookups ask Apple's iTunes service for the song name. Covers may load from YouTube or Apple.</p>
-    <p><a href="https://github.com/atulpatildbz/vibe-engine/blob/main/docs/ste100_project_log.md" target="_blank" rel="noopener">Read the plain-English guide</a></p>`;
+    <p><a href="https://github.com/atulpatildbz/nexttrack/blob/main/docs/ste100_project_log.md" target="_blank" rel="noopener">Read the plain-English guide</a></p>`;
 }
 
 /* ---- Mixes */
@@ -1725,7 +1725,7 @@ const ACTIONS = {
     const log = store.raw(BANDIT_LOG_KEY);
     if (!log) { toast("Nothing logged yet. Like or skip a preview first."); return; }
     const url = URL.createObjectURL(new Blob([log], { type: "application/x-ndjson" }));
-    const a = Object.assign(document.createElement("a"), { href: url, download: "vibeengine_bandit_propensity_log.jsonl" });
+    const a = Object.assign(document.createElement("a"), { href: url, download: "nexttrack_bandit_propensity_log.jsonl" });
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   },

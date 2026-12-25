@@ -350,3 +350,12 @@ Claude Opus 5.6 (High) rebuilt `web/index.html`, `web/style.css`, and `web/app.j
   - **Paste / Share:** Paste song titles or YouTube links straight from your clipboard.
   - **Live iTunes cold-start:** Search songs released today that are not in the 33k catalog; the app matches by artist or genre via Apple iTunes CORS.
 - **Scoring fixes:** Prevents noisy cross-scene cosine mixing between the Global and Hindi/Marathi embedding spaces, splits Daily Mixes by scene before clustering, merges artist spelling variants in caps (`Ajay-Atul` / `Ajay Gogavale`, `A.R.` / `A. R. Rahman`), and tags manual `theta` choices separately in the bandit propensity log.
+
+---
+
+## 14. Rename to NextTrack
+
+We renamed the app and GitHub repository from `VibeEngine` (`vibe-engine`) to **NextTrack** (`nexttrack`) so the name clearly states what the app does.
+
+- **New Live URL:** `https://atulpatildbz.github.io/nexttrack/`
+- **New GitHub Repo:** `https://github.com/atulpatildbz/nexttrack`
