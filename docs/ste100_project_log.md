@@ -359,3 +359,27 @@ We renamed the app and GitHub repository from `VibeEngine` (`vibe-engine`) to **
 
 - **New Live URL:** `https://atulpatildbz.github.io/nexttrack/`
 - **New GitHub Repo:** `https://github.com/atulpatildbz/nexttrack`
+
+---
+
+## 15. Phase 12: NextTrack v2 — Spotify Deep Dive, Live Queue Steering, and Offline PWA
+
+Two Claude Opus 5.6 (High) sub-agents and Gemini Neon (High) ran deep audits of both the recommendation engine and the mobile app. We shipped every winning upgrade into NextTrack v2.
+
+### Algorithm upgrades shipped (tested on 500 unseen validation playlists)
+
+1. **Two-hop neighbour diffusion + Probit/Z Discovery Dial (`pool = 600`):** Fixed the stuck Deep Cuts dial where mega-hits like *In the End* stayed at #1 even at `theta = 0.75`. On a *Numb* radio at `theta = 0.75`, average dial position moved from `0.20` to **`0.54`** and *In the End* stepped aside for deeper rock picks.
+2. **Three safe openers, then drift ("Anchor-then-Drift"):** Opens every radio with three high-confidence songs that still respect your discovery setting (`dial >= 0.4 * theta`). First-3 precision at Deep Cuts rose from `0.203` to **`0.297`**.
+3. **Smooth DJ ordering (5-song window):** Reorders tracks inside a 5-song sliding window to reduce jarring mood jumps (**+28%** smoother song-to-song transitions in independent 768-dim MAEST audio space).
+4. **Combined radio gain:** At `theta = 0.45`, one-song radios gained **+11% NDCG@10** and **+22% first-3 precision** at the same novelty.
+5. **Live session steering (with Undo):** Tapping **Skip** (in the first 10 seconds) or **Like** now immediately reshapes the unplayed queue while keeping played songs fixed. Positive likes and completions add two-hop boosts; skips push away from the skipped artist and cluster.
+6. **Exposure fatigue (3-day decay):** Discover Weekly and Daily Mixes remember recently shown songs in `localStorage`, delivering **+76%** more distinct good songs across 7 daily refreshes.
+7. **Cleaner Hindi & Marathi graph:** Our first author-disjoint Hindi and Marathi holdout test (`results/hindi_marathi_eval.json`) showed `EASE^R` reached `0.2473` Seed-1 and `0.2897` Seed-5 `NDCG@10` (5.8x popularity), and removing weak `ItemKNN` improved Marathi accuracy. We switched the regional blend to `0.65 EASE^R + 0.35 RP3beta` and filtered out junk kids/compilation uploads.
+
+### Phone app & PWA upgrades shipped
+
+- **Fixed mobile song picker in Sync:** Results now render inline above the tab bar (5 of 5 taps work on a 360 px screen) and stay open while adding multiple songs.
+- **Installable Home-Screen PWA + Offline Service Worker (`sw.js`, `manifest.webmanifest`):** Repeat opens paint in **~56 ms** and work completely offline with all 33k songs cached. On Android, installing NextTrack also enables **Share from YouTube Music → NextTrack** (`share_target`).
+- **YouTube links in main Radio search:** Pasting any YouTube or YouTube Music link into the main search bar now starts a radio directly.
+- **Playback & lock-screen fixes:** Auto-recovers from failed iTunes preview lookups, fixes lock-screen Pause/Previous/Seek controls, and debounces typo search to stop typing stalls on phones.
+- **Content-hashed deploys (`src/stamp_release.py`):** Stamps a `data_version` SHA into `meta.json` and `?v=<sha>` into `index.html` so cached phones update cleanly without mixing old and new binary files.

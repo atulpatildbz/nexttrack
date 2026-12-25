@@ -111,11 +111,26 @@ MARATHI_TITLE_RE = re.compile(
 )
 
 
+JUNK_UPLOAD_RE = re.compile(
+    r"\b(kids\s*planet|cocomelon|chuchu\s*tv|nursery\s*rhymes|jukebox|nonstop|mashup|full\s*movie|full\s*album|dialogue|trailer|teaser|making\s*of|live\s*symphony|status\s*video|whatsapp\s*status|ringtone)\b",
+    re.IGNORECASE,
+)
+
+
 def is_junk_artist(a: str) -> bool:
     s = str(a or "").strip()
     if not s or len(s) < 2:
         return True
+    if JUNK_UPLOAD_RE.search(s):
+        return True
     return bool(DATE_ARTIST_RE.match(s))
+
+
+def is_junk_title(t: str) -> bool:
+    s = str(t or "").strip()
+    if not s or len(s) < 2 or len(s) > 62:
+        return True
+    return bool(JUNK_UPLOAD_RE.search(s))
 
 
 def clean_display_title(t: str) -> str:
@@ -313,7 +328,7 @@ def main():
     title_to_atv_key: dict[str, str] = {}
     for pl in playlists:
         for tr in pl["tracks"]:
-            if is_junk_artist(tr["artist"]):
+            if is_junk_artist(tr["artist"]) or is_junk_title(tr["title"]):
                 continue
             if tr["is_atv"] and len(tr["title_norm"]) >= 4:
                 title_to_atv_key.setdefault(tr["title_norm"], tr["key"])
@@ -332,7 +347,7 @@ def main():
         pl_keys = []
         seen = set()
         for tr in pl["tracks"]:
-            if is_junk_artist(tr["artist"]):
+            if is_junk_artist(tr["artist"]) or is_junk_title(tr["title"]):
                 continue
             k = tr["key"]
             a_low = norm_key(tr["artist"])
@@ -406,13 +421,13 @@ def main():
     W_rp3 = fit_rp3beta(X_reg, alpha=0.75, beta=0.20, top_k=min(200, n_reg - 1)).toarray()
     S_knn = fit_itemknn_bm25(X_reg, top_k=min(200, n_reg - 1)).toarray()
 
-    # Row-max normalize and fuse (EASE 0.45 + RP3beta 0.35 + ItemKNN 0.20)
+    # Row-max normalize and fuse: EASE (0.65) + RP3beta (0.35) — drops weak ItemKNN that hurt Marathi holdout!
     def rmax(M: np.ndarray) -> np.ndarray:
         M = np.maximum(M, 0.0)
         mx = np.maximum(M.max(axis=1, keepdims=True), 1e-8)
         return M / mx
 
-    H_reg = 0.45 * rmax(B_ease) + 0.35 * rmax(W_rp3) + 0.20 * rmax(S_knn)
+    H_reg = 0.65 * rmax(B_ease) + 0.35 * rmax(W_rp3)
     np.fill_diagonal(H_reg, -1e9)
 
     # Extract Top-48 neighbors (offset indices by n_global!)

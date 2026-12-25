@@ -12,7 +12,9 @@
   <meta name="description" content="NextTrack — song radio, daily mixes and discovery across Global, Hindi and Marathi music. Runs entirely in your browser." />
   <title>NextTrack</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23191c24'/%3E%3Cpath d='M6 21v-5M11 21v-9M16 21v-6M21 21v-11M26 21v-4' stroke='%23f6ad49' stroke-width='2' stroke-linecap='round'/%3E%3Cpath d='M18.5 6v20' stroke='%23ff5a3c' stroke-width='2'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="style.css?v=7" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icon-180.png" />
+  <link rel="stylesheet" href="style.css?v=e65fdde7a3" />
 </head>
 <body>
 
@@ -78,7 +80,25 @@
     <h1 id="syncH">Bring your listening</h1>
     <p class="lead">Matching happens on this device. Your files and pasted songs are not uploaded.</p>
 
-    <div id="syncSummary"></div>
+    <section class="block" aria-labelledby="ptH">
+      <h2 id="ptH">Pick or paste songs</h2>
+      <p class="hint">Search and tap songs below, or paste YouTube / YouTube Music links and song names.</p>
+      <div class="search" id="pickBox" style="margin-bottom:10px">
+        <svg class="ic"><use href="#i-search"/></svg>
+        <label class="sr" for="pickQ">Search songs to add to your mixes</label>
+        <input id="pickQ" type="search" placeholder="Search a song to add..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
+        <div id="pickResults" class="results" hidden></div>
+      </div>
+      <div id="syncSummary"></div>
+      <div id="pickedChips" class="chips" style="margin-bottom:10px"></div>
+      <label class="sr" for="pasteBox">Songs or YouTube links, one per line</label>
+      <textarea id="pasteBox" rows="4" placeholder="Paste YouTube / YT Music links or Artist - Title (one per line)&#10;https://music.youtube.com/watch?v=...&#10;Arijit Singh - Channa Mereya" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+      <div class="field-row">
+        <button class="btn" type="button" data-act="paste-match">Match pasted</button>
+        <button class="btn quiet" type="button" data-act="paste-clip" id="clipBtn">Paste from clipboard</button>
+      </div>
+      <p id="pasteStatus" class="status-line" role="status"></p>
+    </section>
 
     <section class="block" aria-labelledby="lbH">
       <h2 id="lbH">ListenBrainz</h2>
@@ -109,24 +129,6 @@
       </details>
     </section>
 
-    <section class="block" aria-labelledby="ptH">
-      <h2 id="ptH">Pick or paste songs</h2>
-      <p class="hint">Search and tap songs below, or paste YouTube / YouTube Music links and song names.</p>
-      <div class="search" id="pickBox" style="margin-bottom:10px">
-        <svg class="ic"><use href="#i-search"/></svg>
-        <label class="sr" for="pickQ">Search songs to add to your mixes</label>
-        <input id="pickQ" type="search" placeholder="Search a song to add..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
-        <div id="pickResults" class="results" hidden></div>
-      </div>
-      <div id="pickedChips" class="chips" style="margin-bottom:10px"></div>
-      <label class="sr" for="pasteBox">Songs or YouTube links, one per line</label>
-      <textarea id="pasteBox" rows="4" placeholder="Paste YouTube / YT Music links or Artist - Title (one per line)&#10;https://music.youtube.com/watch?v=...&#10;Arijit Singh - Channa Mereya" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
-      <div class="field-row">
-        <button class="btn" type="button" data-act="paste-match">Match pasted</button>
-        <button class="btn quiet" type="button" data-act="paste-clip" id="clipBtn">Paste from clipboard</button>
-      </div>
-      <p id="pasteStatus" class="status-line" role="status"></p>
-    </section>
   </section>
 
   <!-- Tune -->
@@ -219,6 +221,6 @@
 <audio id="audio" preload="auto" playsinline></audio>
 
 <noscript><p style="padding:24px">NextTrack runs entirely in your browser and needs JavaScript turned on.</p></noscript>
-<script src="app.js?v=7"></script>
+<script src="app.js?v=613dd6460c"></script>
 </body>
 </html>

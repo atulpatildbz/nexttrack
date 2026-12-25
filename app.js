@@ -273,6 +273,7 @@ const STATE = {
   policy: null,         // {arm, prop, by}
   history: { lb: [], takeout: [], paste: [], likes: [], ...store.get(HISTORY_KEY, {}) }, // source -> [[songKey, plays]]
   mixes: null, openMix: 0,
+  steer: { votes: [], ban: new Set() },
 };
 STATE.policy = { arm: nearestArm(STATE.settings.theta), prop: 1, by: "manual" };
 
@@ -321,8 +322,8 @@ async function loadModel() {
   $("loadBar").classList.remove("done");
   try {
     const meta = await step(need("data/meta.json", { cache: "no-cache" }).then((r) => r.json()));
-    // Version the big files by catalog shape so a deploy never mixes old and new ones.
-    const v = `?v=${[meta.n_items, meta.n_hindi || 0, meta.n_marathi || 0].join("-")}`;
+    // data_version is a hash of the files. Counts alone miss a retrain that keeps the same songs.
+    const v = `?v=${meta.data_version || [meta.n_items, meta.n_hindi || 0, meta.n_marathi || 0].join("-")}`;
     const bin = (name) => step(need(`data/${name}${v}`).then((r) => r.arrayBuffer()));
     const [catalog, idxB, wB, embB] = await Promise.all([
       step(need(`data/catalog.json${v}`).then((r) => r.json())),
@@ -405,15 +406,98 @@ function embCosine(i, j) {
  * Distilled neighbour graph + dense cosine -> Discovery Knob -> artist/album/gap-capped MMR.
  * anchors: [{i, w, keep}]  w = weight, keep = the anchor itself may be recommended.
  */
+const UP = { hop2: 1.0, cos: 0.22, pool: 600, lam0: 7, lam0Multi: 5, floor: 0.92, kappa: 0.4, window: 5, likeHop: 0.45 };
+const FATIGUE_KEY = "vibeengine_fatigue_v1";
+
+function dialPos(i) {
+  return Math.min(1, Math.max(0, (STATE.catalog[i][5] / 100 - 11.5) / 4.7));
+}
+
+function addHops(S, a, w) {
+  const { nbrIdx, nbrW } = STATE, K = STATE.meta.top_k_neighbors, two = new Map();
+  let mx = 1e-9;
+  for (let j = a * K, end = a * K + K; j < end; j++) {
+    const b = nbrIdx[j], w1 = nbrW[j] / 255;
+    S[b] += w * w1;
+    for (let l = b * K, end2 = b * K + K; l < end2; l++) {
+      const c = nbrIdx[l];
+      if (c === a) continue;
+      const v = (two.get(c) || 0) + w1 * (nbrW[l] / 255);
+      two.set(c, v);
+      if (v > mx) mx = v;
+    }
+  }
+  for (const [c, v] of two) S[c] += (UP.hop2 * w * v) / mx;
+}
+
+function applyDialRaw(scores, pool, lambda, noise) {
+  const n = pool.length, sc = pool.map((i) => scores[i]);
+  const mu = sc.reduce((a, b) => a + b, 0) / n;
+  const sd = Math.sqrt(sc.reduce((a, b) => a + (b - mu) ** 2, 0) / n) || 1;
+  return sc.map((v, r) => {
+    const x = 1 - (2 * r + 1) / n, ln = Math.log(Math.max(1 - x * x, 1e-12)), u = 2 / (Math.PI * 0.147) + ln / 2;
+    const probit = Math.SQRT2 * Math.sign(x) * Math.sqrt(Math.max(0, Math.sqrt(u * u - ln / 0.147) - u));
+    const t = 0.5 * ((v - mu) / sd) + 0.5 * probit;
+    return t - lambda * Math.max(0, UP.floor - dialPos(pool[r])) + (noise ? noise[r] : 0);
+  });
+}
+
+function smoothOrder(items, keep = 3, win = UP.window) {
+  if (items.length <= keep + 1) return items;
+  const out = items.slice(0, Math.max(keep, 1)), rest = items.slice(Math.max(keep, 1));
+  while (rest.length) {
+    const recent = new Set(out.slice(-4).map((i) => STATE.canon[i])), last = out[out.length - 1];
+    let best = -1, bv = -2;
+    for (const strict of [true, false]) {
+      for (let j = 0; j < Math.min(win, rest.length); j++) {
+        if (strict && recent.has(STATE.canon[rest[j]])) continue;
+        const v = embCosine(last, rest[j]);
+        if (v > bv) { bv = v; best = j; }
+      }
+      if (best >= 0) break;
+    }
+    out.push(rest.splice(best, 1)[0]);
+  }
+  return out;
+}
+
+function fatigueBoost() {
+  const rec = store.get(FATIGUE_KEY, {}), nowDay = Math.floor(Date.now() / 86400000);
+  return (i) => {
+    const entry = rec[songKey(i)];
+    if (!entry) return 1.0;
+    const days = Math.max(0, nowDay - entry[1]);
+    const str = entry[0] * Math.exp(-days / 3);
+    return 1 - 0.5 * Math.min(1, str);
+  };
+}
+
+function recordExposure(items) {
+  const rec = store.get(FATIGUE_KEY, {}), nowDay = Math.floor(Date.now() / 86400000);
+  for (const i of items) {
+    const k = songKey(i), prev = rec[k];
+    const str = prev ? prev[0] * Math.exp(-Math.max(0, nowDay - prev[1]) / 3) + 1 : 1;
+    rec[k] = [Number(str.toFixed(3)), nowDay];
+  }
+  const entries = Object.entries(rec).filter(([, v]) => nowDay - v[1] <= 21);
+  if (entries.length > 600) entries.sort((a, b) => b[1][1] - a[1][1]).splice(600);
+  store.set(FATIGUE_KEY, Object.fromEntries(entries));
+}
+
+/**
+ * NextTrack v2 engine: 2-hop distilled graph + dense cosine + Probit/Z Discovery Dial
+ * + 3 safe openers ("Anchor-then-Drift") + live session steering + MMR + 5-song DJ flow.
+ */
 function recommendTracks(anchors, opts = {}) {
   const {
     k = 25, theta = 0.45, capArtist = 2, capAlbum = 1, gap = 4, capSeedArtist = 2,
-    lam = 0.78, freshNoise = FRESH_NOISE, gammaMax = 0.9,
-    rng = Math.random, allow = null, exclude = null,
+    lam = 0.78, freshNoise = FRESH_NOISE,
+    rng = Math.random, allow = null, exclude = null, head = [], steer = STATE.steer,
+    open = head.length ? 0 : 3, smooth = true, boost = null,
   } = opts;
   if (!anchors.length) return [];
-  const { N, nbrIdx, nbrW, emb, embNorms, catalog, canon, nGlobal, titleKeys } = STATE;
-  const K = STATE.meta.top_k_neighbors, D = STATE.meta.emb_dim;
+  const { N, emb, embNorms, catalog, canon, nGlobal, titleKeys } = STATE;
+  const D = STATE.meta.emb_dim;
   const banned = new Set(exclude || []);
   const seedArtists = new Set(), usedTitles = new Set();
   for (const a of anchors) {
@@ -421,12 +505,16 @@ function recommendTracks(anchors, opts = {}) {
     if (!a.keep) { banned.add(a.i); usedTitles.add(titleKeys[a.i]); }
   }
 
-  // 1. Distilled hybrid neighbour scores
+  // 1. One-hop + max-normalised two-hop neighbour diffusion (plus positive-led steering hops)
   const scores = new Float32Array(N);
   for (const a of anchors) {
-    const off = a.i * K;
-    for (let j = 0; j < K; j++) scores[nbrIdx[off + j]] += (a.w * nbrW[off + j]) / 255;
+    addHops(scores, a.i, a.w);
     if (a.keep) scores[a.i] += 0.35 + a.w;
+  }
+  if (steer?.votes?.length) {
+    for (const v of steer.votes) {
+      if (v.w > 0) addHops(scores, v.i, UP.likeHop * v.w);
+    }
   }
 
   // 2. Dense 64-d cosine, one query vector per embedding space
@@ -447,64 +535,96 @@ function recommendTracks(anchors, opts = {}) {
     if (!v) continue;
     let dot = 0;
     for (let d = 0, o = i * D; d < D; d++) dot += emb[o + d] * v[d];
-    if (dot > 0) scores[i] += (0.22 * dot) / embNorms[i];
+    if (dot > 0) scores[i] += (UP.cos * dot) / embNorms[i];
   }
 
-  // 3. Top-300 candidate pool
-  const ok = (i) => !banned.has(i) && (!allow || allow(i));
+  // 3. Top-600 candidate pool (with optional exposure fatigue damping)
+  const ok = (i) => !banned.has(i) && !usedTitles.has(titleKeys[i]) && (!allow || allow(i));
   let pool = [];
-  for (let i = 0; i < N; i++) if (scores[i] > 0.05 && ok(i)) pool.push(i);
-  if (pool.length < 300) {
-    pool = [];
-    for (let i = 0; i < N; i++) if (scores[i] > 0 && ok(i)) pool.push(i);
+  for (let i = 0; i < N; i++) {
+    if (boost && scores[i] > 0) scores[i] *= boost(i);
+    if (scores[i] > 0 && ok(i)) pool.push(i);
   }
   pool.sort((a, b) => scores[b] - scores[a]);
-  pool.length = Math.min(pool.length, 300);
+  pool.length = Math.min(pool.length, UP.pool);
   if (!pool.length) return [];
 
-  // 4. Discovery Knob: z(score) - gammaMax * theta * z(log pop) + freshness noise
-  const z = (arr) => {
-    const mu = arr.reduce((a, b) => a + b, 0) / arr.length;
-    const sd = Math.sqrt(arr.reduce((a, b) => a + (b - mu) ** 2, 0) / arr.length) || 1;
-    return arr.map((v) => (v - mu) / sd);
-  };
-  const zS = z(pool.map((i) => scores[i])), zP = z(pool.map((i) => STATE.logPop[i]));
-  const adj = zS.map((v, n) => v - gammaMax * theta * zP[n] + (freshNoise > 0 ? freshNoise * gauss(rng) : 0));
+  // 4. Probit+Z Discovery Dial (handles hit outliers cleanly) + live session steering
+  const slope = anchors.length > 1 ? UP.lam0Multi : UP.lam0;
+  const noise = freshNoise > 0 ? pool.map(() => freshNoise * gauss(rng)) : null;
+  const adj = applyDialRaw(scores, pool, slope * theta, noise);
+  if (steer?.votes?.length) steerScores(pool, adj, steer);
   const aMin = Math.min(...adj), aMax = Math.max(...adj);
   const rel = adj.map((v) => (v - aMin) / (aMax - aMin + 1e-8));
+
+  // Anchor-then-Drift openers: 3 safe high-confidence picks that still respect dial >= 0.4 * theta
+  let first = rel;
+  if (open > 0) {
+    const openAdj = applyDialRaw(scores, pool, slope * 0.1, noise);
+    if (steer?.votes?.length) steerScores(pool, openAdj, steer);
+    const oMin = Math.min(...openAdj), oMax = Math.max(...openAdj);
+    first = openAdj.map((v, idx) => (dialPos(pool[idx]) >= UP.kappa * theta ? (v - oMin) / (oMax - oMin + 1e-8) : -1));
+  }
 
   // 5. Artist/album/gap-capped MMR
   const albumKey = (i) => `${canon[i]}|${(catalog[i][2] || "").toLowerCase()}`;
   const chosen = [], maxRed = new Float32Array(pool.length), live = new Uint8Array(pool.length).fill(1);
   const artCnt = new Map(), albCnt = new Map();
-  pool.forEach((i, n) => { if (usedTitles.has(titleKeys[i])) live[n] = 0; });
+  pool.forEach((i, n) => { if (usedTitles.has(titleKeys[i]) || steer.ban.has(canon[i])) live[n] = 0; });
 
-  while (chosen.length < k) {
-    const recent = new Set(chosen.slice(-gap).map((i) => canon[i]));
-    let best = -1, bestV = -1e9, fall = -1, fallV = -1e9;
-    for (let j = 0; j < pool.length; j++) {
-      if (!live[j]) continue;
-      const v = lam * rel[j] - (1 - lam) * maxRed[j];
-      if (v > bestV && !recent.has(canon[pool[j]])) { bestV = v; best = j; }
-      if (v > fallV) { fallV = v; fall = j; }
-    }
-    const pick = best !== -1 ? best : fall;
-    if (pick === -1) break;
-
-    const item = pool[pick], art = canon[item], alb = albumKey(item), title = titleKeys[item];
+  const take = (item) => {
+    const art = canon[item], alb = albumKey(item), title = titleKeys[item];
     chosen.push(item);
-    live[pick] = 0;
     const na = (artCnt.get(art) || 0) + 1, nb = (albCnt.get(alb) || 0) + 1;
     artCnt.set(art, na); albCnt.set(alb, nb);
     const artLimit = seedArtists.has(art) ? Math.min(capArtist, capSeedArtist) : capArtist;
     for (let j = 0; j < pool.length; j++) {
       if (!live[j]) continue;
       const c = pool[j];
-      if ((na >= artLimit && canon[c] === art) || (nb >= capAlbum && albumKey(c) === alb) || titleKeys[c] === title) live[j] = 0;
+      if (c === item || (na >= artLimit && canon[c] === art) || (nb >= capAlbum && albumKey(c) === alb) || titleKeys[c] === title) live[j] = 0;
       else { const sim = embCosine(c, item); if (sim > maxRed[j]) maxRed[j] = sim; }
     }
+  };
+  head.forEach(take); // songs already heard stay put and still count toward the caps
+
+  const openCutoff = head.length + open;
+  while (chosen.length < k) {
+    const r = chosen.length < openCutoff ? first : rel;
+    const recent = new Set(chosen.slice(-gap).map((i) => canon[i]));
+    let best = -1, bestV = -1e9, fall = -1, fallV = -1e9;
+    for (let j = 0; j < pool.length; j++) {
+      if (!live[j]) continue;
+      const v = lam * r[j] - (1 - lam) * maxRed[j];
+      if (v > bestV && !recent.has(canon[pool[j]])) { bestV = v; best = j; }
+      if (v > fallV) { fallV = v; fall = j; }
+    }
+    const pick = best !== -1 ? best : fall;
+    if (pick === -1) break;
+
+    take(pool[pick]);
   }
-  return chosen;
+  return smooth ? smoothOrder(chosen, Math.max(head.length, openCutoff)) : chosen;
+}
+
+/* Session steering. Lives in memory only; a new radio starts clean. */
+const freshSteer = () => ({ votes: [], ban: new Set() }); // votes: [{i, w}]  w > 0 liked, w < 0 skipped
+const STEER_GAIN = 0.4, STEER_SKIP_ARTIST = 4, STEER_LIKE_ARTIST = 1.2, STEER_FADE = 0.85;
+
+/**
+ * Add session votes to the pool's z-scores. Similarity is standardised within the pool:
+ * raw cosines run higher in the Hindi/Marathi space, where one skip would replace twice as many songs.
+ */
+function steerScores(pool, adj, { votes }) {
+  const { canon } = STATE;
+  votes.forEach(({ i: v, w }, n) => {
+    const g = w * STEER_FADE ** (votes.length - 1 - n); // older votes count less
+    const sim = pool.map((c) => embCosine(c, v)), mu = sim.reduce((s, z) => s + z, 0) / sim.length;
+    const sd = Math.sqrt(sim.reduce((s, z) => s + (z - mu) ** 2, 0) / sim.length) || 1;
+    pool.forEach((c, j) => {
+      const same = canon[c] !== canon[v] ? 0 : w < 0 ? STEER_SKIP_ARTIST : STEER_LIKE_ARTIST;
+      adj[j] += g * ((STEER_GAIN * (sim[j] - mu)) / sd + same);
+    });
+  });
 }
 
 /** Popular tracks that share the given moods. moods: Map(mood -> weight) */
@@ -569,30 +689,32 @@ function planAnchors(anchors, scene) {
 }
 
 /** Recommend for the current scene, optionally blending one guest from other scenes per four songs. */
-function buildList(anchors, k, extra = {}) {
+function buildList(anchors, k, head = [], headGuests = new Set()) {
   const { theta, cap, fresh, scene, blend } = STATE.settings;
   const base = {
     theta, capArtist: cap, freshNoise: fresh ? FRESH_NOISE : 0,
-    rng: mulberry32(STATE.noiseSeed), ...extra,
+    rng: mulberry32(STATE.noiseSeed),
   };
   const plan = planAnchors(anchors, scene);
-  const main = recommendTracks(plan.anchors, { ...base, k, allow: scene < 0 ? null : (i) => langOf(i) === scene });
-  if (!blend || scene >= 0 || !anchors.length) return { items: main, plan };
+  const all = (h) => recommendTracks(plan.anchors, { ...base, k, head: h, allow: scene < 0 ? null : (i) => langOf(i) === scene });
+  if (!blend || scene >= 0 || !anchors.length) return { items: all(head), plan };
 
-  const home = scene < 0 ? new Set(anchors.map((a) => langOf(a.i))) : new Set([scene]);
+  const home = new Set(anchors.map((a) => langOf(a.i)));
+  const homeHead = head.filter((i) => !headGuests.has(i));
+  const main = all(homeHead);
   const others = [0, 1, 2].filter((l) => !home.has(l) && STATE.langCount[l] > 20);
   const per = Math.ceil(Math.floor(k / 4) / Math.max(others.length, 1));
   const lists = others.map((l) =>
     recommendTracks(planAnchors(anchors, l).anchors, { ...base, k: per, capArtist: 1, allow: (i) => langOf(i) === l }));
   const guests = [];
-  for (let r = 0; r < per; r++) for (const l of lists) if (l[r] !== undefined && !main.includes(l[r])) guests.push(l[r]);
-  const items = [];
-  let m = 0, g = 0;
+  for (let r = 0; r < per; r++) for (const l of lists) if (l[r] !== undefined && !main.includes(l[r]) && !head.includes(l[r])) guests.push(l[r]);
+  const items = [...head];
+  let m = homeHead.length, g = 0;
   while (items.length < k && (m < main.length || g < guests.length)) {
     if (((items.length + 1) % 4 === 0 && g < guests.length) || m >= main.length) items.push(guests[g++]);
     else items.push(main[m++]);
   }
-  return { items, plan };
+  return { items, plan, guests: new Set([...headGuests, ...guests]) };
 }
 
 /** Split a listening history into mixes: by scene first (vectors only compare within one), then by taste. */
@@ -739,7 +861,7 @@ function fuzzyScan(tokens) {
   return out;
 }
 
-function searchCatalog(query, { limit = 8, scene = -1 } = {}) {
+function searchCatalog(query, { limit = 8, scene = -1, quick = false } = {}) {
   const nq = normStr(query);
   if (!nq) return { hits: [], others: [] };
   const toks = nq.split(" ");
@@ -761,6 +883,7 @@ function searchCatalog(query, { limit = 8, scene = -1 } = {}) {
     const t = STATE.titleKeys[i];
     return t === nq ? 600 : t.startsWith(nq) || STATE.searchKeys[i].startsWith(` ${nq}`) ? 300 : 0;
   });
+  if (quick && hits.length < 3) return null; // sound and typo passes wait for a pause in typing
   if (hits.length < 3 && nq.length > 2) { // nothing by spelling: try by sound
     STATE.soundKeys ||= STATE.searchKeys.map(soundKey);
     const seen = new Set(hits.map((h) => h[0]));
@@ -813,17 +936,26 @@ function matchSong({ artist = "", title = "", vid = "" }) {
   return best;
 }
 
+const LINK = /(?:[?&]v=|youtu\.be\/|\/(?:shorts|live|embed)\/)([\w-]{11})/;
+/** Pasted text -> one entry per song, even when several links arrive on one line. */
+const songLines = (text) => text.split(/\n+/).flatMap((l) => {
+  const links = l.match(/https?:\/\/\S+/g) || [];
+  return links.length > 1 ? links : [l];
+}).map((s) => s.trim()).filter(Boolean);
+
+/** What a YouTube link is called, for songs the catalog does not have. */
+async function linkInfo(vid) {
+  const u = encodeURIComponent(`https://www.youtube.com/watch?v=${vid}`);
+  const d = await fetchJson(`https://www.youtube.com/oembed?url=${u}&format=json`);
+  return { artist: (d.author_name || "").replace(/ - Topic$/, ""), title: d.title || "" };
+}
+
 /** One pasted line: "Artist - Title", a share sentence, a YouTube link, or loose words. */
 async function matchLine(line) {
-  const link = line.match(/(?:[?&]v=|youtu\.be\/|\/shorts\/)([\w-]{11})/);
+  const link = line.match(LINK);
   if (link) {
-    const vid = link[1];
-    if (STATE.byVid.has(vid)) return STATE.byVid.get(vid);
-    try {
-      const u = encodeURIComponent(`https://www.youtube.com/watch?v=${vid}`);
-      const d = await fetchJson(`https://www.youtube.com/oembed?url=${u}&format=json`);
-      return matchSong({ artist: (d.author_name || "").replace(/ - Topic$/, ""), title: d.title || "" });
-    } catch { return null; }
+    if (STATE.byVid.has(link[1])) return STATE.byVid.get(link[1]);
+    try { const i = matchSong(await linkInfo(link[1])); if (i !== null) return i; } catch { /* private or offline: try the words around the link */ }
   }
   const text = line.replace(/https?:\/\/\S+/g, "").replace(/^\s*(?:\d{1,3}[.)]|[-*•])\s+/, "").trim();
   if (!text) return null;
@@ -940,7 +1072,13 @@ async function playTrack(i, listId, { auto = false } = {}) {
   tintFor(i);
   let info;
   try { info = await findPreview(i); }
-  catch { if (token === P.token) { P.status = "error"; renderPlayer(); } return; }
+  catch {
+    if (token !== P.token) return;
+    P.status = "error"; renderPlayer();
+    // iTunes refuses bursts, so wait longer each time before moving on.
+    if (auto && ++P.misses < 5) { await sleep(3000 * P.misses); if (token === P.token) nextTrack(true); }
+    return;
+  }
   if (token !== P.token) return;
   refreshArt(i);
   if (!info.url) {
@@ -975,6 +1113,13 @@ function nextTrack(auto = false) {
   else { audio.pause(); P.status = "paused"; renderPlayer(); toast("That was the last song in this list"); }
 }
 
+/** Like every music app: back restarts the song first, then goes to the one before. */
+function prevTrack() {
+  const items = LISTS.get(P.listId)?.items || [], at = items.indexOf(P.i);
+  if (P.live && (audio.currentTime > 3 || at <= 0)) { audio.currentTime = 0; audio.play().catch(() => {}); }
+  else if (at > 0) playTrack(items[at - 1], P.listId);
+}
+
 function feedback(evt, reward) {
   if (P.i < 0) return;
   const by = LISTS.get(P.listId)?.policy || STATE.policy;
@@ -989,7 +1134,8 @@ function setLike(on) {
   STATE.history.likes = likes;
   saveHistory();
   if (on && !P.liked.has(key)) { P.liked.add(key); feedback("like", 1.0); } // one reward per song per visit
-  toast(on ? "Liked. Your mixes will use it." : "Like removed");
+  const i = P.i, r = steerQueue({ i, w: on ? 1 : 0 });
+  if (on && r?.swapped) steerToast(r, i, 1); else toast(on ? "Liked. Your mixes will use it." : "Like removed");
   renderPlayer();
 }
 const isLiked = (i) => STATE.history.likes.some(([k]) => k === songKey(i));
@@ -1042,6 +1188,7 @@ function renderPlayer() {
   document.querySelectorAll(".tr").forEach((r) => r.classList.toggle("now", Number(r.dataset.i) === P.i && r.dataset.list === P.listId));
   document.querySelectorAll(".dial-stations i").forEach((s) => s.classList.toggle("on", Number(s.dataset.i) === P.i));
 
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = on ? "playing" : "paused";
   if ("mediaSession" in navigator && window.MediaMetadata) {
     const art = PREVIEWS.get(P.i)?.art;
     navigator.mediaSession.metadata = new MediaMetadata({
@@ -1118,11 +1265,7 @@ document.addEventListener("load", (e) => {
 
 const rarity = (i) => clamp((T(i)[5] / 100 - 11.5) / 4.7, 0, 1); // 11.5 to 16.2 bits
 const RARE_WORD = ["Very well known", "Well known", "Less known", "Rare"];
-function rareHtml(i) {
-  const b = T(i)[5] / 100, lvl = b < 13 ? 0 : b < 14.2 ? 1 : b < 15.2 ? 2 : 3;
-  return `<svg class="rare" viewBox="0 0 18 14" role="img" aria-label="${RARE_WORD[lvl]}">${[0, 1, 2, 3].map((n) =>
-    `<rect class="${n <= lvl ? "f" : ""}" x="${n * 5}" y="${9 - n * 3}" width="3" height="${5 + n * 3}" rx="1"/>`).join("")}</svg>`;
-}
+const rareWord = (i) => { const b = T(i)[5] / 100; return RARE_WORD[b < 13 ? 0 : b < 14.2 ? 1 : b < 15.2 ? 2 : 3]; };
 
 function rowsHtml(items, listId) {
   return `<ol class="tracks">${items.map((i, n) => {
@@ -1130,7 +1273,7 @@ function rowsHtml(items, listId) {
     return `<li class="tr${now ? " now" : ""}" data-i="${i}" data-list="${listId}">
       <button class="tr-main" type="button" data-act="play">
         <span class="rank num">${n + 1}</span><span class="art">${artHtml(i)}</span>
-        <span class="txt"><b>${escapeHtml(title)}</b><span>${escapeHtml(artist)}</span></span>${rareHtml(i)}
+        <span class="txt"><b>${escapeHtml(title)}</b><span>${escapeHtml(artist)}</span></span>
       </button>
       <button class="icon-btn" type="button" data-act="more" aria-label="More for ${escapeHtml(title)}">${icon("more")}</button>
     </li>`;
@@ -1203,12 +1346,12 @@ function seedTitle() {
 }
 
 function renderRadio() {
-  const active = STATE.mode === "weekly" || STATE.seeds.length > 0;
-  const { theta, cap, fresh, scene, blend } = STATE.settings;
+  const going = STATE.mode === "weekly" || STATE.seeds.length > 0, active = going && !STATE.home;
+  const { theta, scene } = STATE.settings;
   if (!active) {
-    LISTS.delete("radio");
+    if (!going) LISTS.delete("radio");
     $("station").innerHTML = $("radioNote").innerHTML = "";
-    $("radioBody").innerHTML = `<div class="start"><h1>Pick a song to start a radio</h1><div class="tiles">${presetList().map((i) => `
+    $("radioBody").innerHTML = `${going ? `<button class="btn quiet resume" type="button" data-act="resume">${icon("radio")}<span>Back to ${escapeHtml(seedTitle().title)}</span></button>` : ""}<div class="start"><h1>Pick a song to start a radio</h1><div class="tiles">${presetList().map((i) => `
       <button class="tile" type="button" data-act="start" data-i="${i}"><span class="art">${artHtml(i, true)}</span>
       <span class="txt"><b>${escapeHtml(T(i)[1])}</b><span>${escapeHtml(T(i)[0])}</span></span></button>`).join("")}</div></div>`;
     return;
@@ -1216,7 +1359,6 @@ function renderRadio() {
 
   const { items, plan } = STATE.radio;
   const { title, by } = seedTitle();
-  const chips = [`θ ${theta.toFixed(2)}`, `${cap} per artist`, fresh ? "Fresh picks" : "Fixed picks", ...(blend ? ["Blended"] : [])];
   const showSeeds = STATE.mode === "seeds" && STATE.seeds.length > 1;
   $("station").innerHTML = `
     <div class="glass">
@@ -1226,7 +1368,6 @@ function renderRadio() {
         <div class="dial-labels"><span>Familiar</span><span>Balanced</span><span>Deep cuts</span></div>
       </a>
     </div>
-    <div class="chips">${chips.map((c) => `<a class="chip" href="#tune"><span>${c}</span></a>`).join("")}</div>
     ${showSeeds ? `<div class="chips" role="group" aria-label="Songs this radio starts from">${STATE.seeds.map((s, n) => {
       const name = s.t === "track" ? T(s.i)[1] : s.title;
       return `<button class="chip seed" type="button" data-act="drop-seed" data-n="${n}" aria-label="Remove ${escapeHtml(name)}"><span><em>${escapeHtml(name)}</em>${icon("close")}</span></button>`;
@@ -1254,20 +1395,78 @@ function renderRadio() {
       <button class="btn quiet" type="button" data-act="reshuffle">New picks</button>
       <button class="icon-btn" type="button" data-act="list-more" data-list="radio" aria-label="Copy, share or open this list">${icon("more")}</button>
     </div>
-    <p class="list-meta"><span>${plural(items.length, "song")}, ${plural(artists, "artist")}</span><span><svg class="rare" viewBox="0 0 18 14" aria-hidden="true"><rect class="f" y="9" width="3" height="5" rx="1"/><rect class="f" x="5" y="6" width="3" height="8" rx="1"/><rect class="f" x="10" y="3" width="3" height="11" rx="1"/><rect class="f" x="15" width="3" height="14" rx="1"/></svg>More bars, rarer song</span></p>
+    <p class="list-meta"><span>${plural(items.length, "song")}, ${plural(artists, "artist")}</span></p>
     ${rowsHtml(items, "radio")}`;
 }
 
-function computeRadio() {
+function computeRadio(head = []) {
   if (!STATE.ready) return;
-  if (STATE.mode === "weekly") STATE.radio = { items: buildWeekly(), plan: null };
+  if (STATE.mode === "weekly") STATE.radio = { items: buildWeekly(head), plan: null };
   else if (STATE.seeds.length) {
     const anchors = STATE.seeds.flatMap((s) => (s.t === "track"
       ? [{ i: s.i, w: 1 }]
       : s.anchors.map((i) => ({ i, w: 1 / s.anchors.length, keep: true }))));
-    STATE.radio = buildList(anchors, 25);
+    STATE.radio = buildList(anchors, 25, head, new Set(head.filter((i) => STATE.radio?.guests?.has(i))));
   } else STATE.radio = null;
   if (STATE.radio) LISTS.set("radio", { items: STATE.radio.items, policy: { ...STATE.policy }, title: seedTitle().title });
+}
+/** Re-rank only what has not played yet. Returns how many upcoming songs changed. */
+function steerQueue(vote, artistToBan) {
+  if (P.listId !== "radio" || !STATE.radio) return null;
+  const before = STATE.radio.items, at = before.indexOf(P.i);
+  if (at < 0) return null;
+  const undo = { votes: STATE.steer.votes, ban: STATE.steer.ban, radio: STATE.radio };
+  STATE.steer = {
+    votes: vote ? [...undo.votes.filter((v) => v.i !== vote.i), vote].slice(-12) : undo.votes,
+    ban: artistToBan === undefined ? undo.ban : new Set([...undo.ban, artistToBan]),
+  };
+  computeRadio(before.slice(0, at + 1));
+  const now = STATE.radio.items, was = new Set(before);
+  const added = now.filter((i) => !was.has(i));
+  patchRows(before, now, at + 1);
+  refreshDials();
+  return { swapped: added.length, before: before.slice(at + 1), after: now.slice(at + 1), undo };
+}
+function refreshDials() {
+  renderTuneDial();
+  const marks = document.querySelector("#station .dial-stations");
+  if (marks) marks.innerHTML = stationMarks(STATE.radio.items);
+}
+function undoSteer(u) {
+  const old = STATE.radio.items;
+  Object.assign(STATE, { steer: { votes: u.votes, ban: u.ban }, radio: u.radio });
+  LISTS.get("radio").items = u.radio.items;
+  patchRows(old, u.radio.items, 0);
+  refreshDials();
+}
+/** Swap only the changed tail rows; kept rows slide, new rows fade in. */
+function patchRows(before, now, from) {
+  const ol = document.querySelector("#radioBody .tracks");
+  if (!ol) return;
+  const top = new Map([...ol.children].map((r) => [Number(r.dataset.i), r.getBoundingClientRect().top]));
+  const box = document.createElement("div");
+  box.innerHTML = rowsHtml(now, "radio");
+  const fresh = [...box.querySelectorAll(".tr")], keep = new Map([...ol.children].map((r) => [Number(r.dataset.i), r]));
+  ol.replaceChildren(...now.map((i, n) => {
+    const row = keep.get(i) || fresh[n];
+    row.querySelector(".rank").textContent = n + 1;
+    return row;
+  }));
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  for (const r of [...ol.children].slice(from)) {
+    const y = top.get(Number(r.dataset.i));
+    if (y === undefined) r.animate([{ opacity: 0, transform: "translateX(24px)" }, { opacity: 1, transform: "none" }], { duration: 320, easing: "ease-out" });
+    else { const d = y - r.getBoundingClientRect().top; if (d) r.animate([{ transform: `translateY(${d}px)` }, { transform: "none" }], { duration: 320, easing: "cubic-bezier(.2,.8,.2,1)" }); }
+  }
+}
+/** Say only what really happened to the queue. */
+function steerToast(r, i, dir) {
+  if (!r || !r.swapped) return;
+  const who = T(i)[0], c = STATE.canon[i], count = (l) => l.filter((x) => STATE.canon[x] === c).length;
+  const lost = count(r.before) > 0 && count(r.after) === 0;
+  toast(dir > 0 ? `More like this · ${r.swapped} new next`
+    : lost ? `Less ${who} · ${r.swapped} new next`
+    : `Changing direction · ${r.swapped} new next`, () => undoSteer(r.undo));
 }
 function runRadio() { computeRadio(); renderRadio(); renderTuneDial(); }
 
@@ -1351,10 +1550,12 @@ function buildMixes(indices, source, weights = new Map()) {
     source, indices, weights, stale: false,
     cards: clusterSeedsIntoMixes(indices).map((c, n) => {
       const anchors = planAnchors(c.items.map((i) => ({ i, w: weights.get(i) || 1 })), -1).anchors;
+      const boost = source === "history" ? fatigueBoost() : null;
       const items = recommendTracks(anchors, {
         k: 15, theta: STATE.settings.theta, capArtist: STATE.settings.cap,
-        freshNoise: 0.1, rng: mulberry32(hashStr(today()) + n), // same mix all day, new one tomorrow
+        freshNoise: 0.1, rng: mulberry32(hashStr(today()) + n), boost, // same mix all day, new one tomorrow
       });
+      if (source === "history" && items.length) recordExposure(items);
       LISTS.set(`mix${n}`, { items, policy: { ...STATE.policy }, title: c.name });
       return { ...c, id: `mix${n}` };
     }).filter((c) => LISTS.get(c.id).items.length),
@@ -1410,7 +1611,7 @@ function trackSheet(i, listId) {
   const d = `data-i="${i}" data-list="${listId}"`;
   const isSeed = STATE.seeds.some((s) => s.i === i);
   openSheet(`
-    <div class="sheet-head"><span class="art">${artHtml(i, true)}</span><span class="txt"><b id="sheetTitle">${escapeHtml(T(i)[1])}</b><span>${escapeHtml(T(i)[0])}</span></span></div>
+    <div class="sheet-head"><span class="art">${artHtml(i, true)}</span><span class="txt"><b id="sheetTitle">${escapeHtml(T(i)[1])}</b><span>${escapeHtml(T(i)[0])} · ${rareWord(i)}</span></span></div>
     <a class="sheet-item" href="${escapeHtml(ytmUrl(i))}" target="_blank" rel="noopener">${icon("out")}${vidOf(i) ? "Open in YouTube Music" : "Find in YouTube Music"}</a>
     ${item("start", "radio", "Start radio from this", d)}
     ${STATE.mode === "seeds" && STATE.seeds.length && !isSeed ? item("add-seed", "plus", "Add to current radio", d) : ""}
@@ -1431,11 +1632,17 @@ function listSheet(listId) {
 }
 
 let toastTimer;
-function toast(msg) {
+function toast(msg, undo, label = "Undo") {
   $("toast").textContent = msg;
+  $("toast").classList.toggle("act", !!undo);
+  if (undo) {
+    const b = Object.assign(document.createElement("button"), { type: "button", textContent: label });
+    b.onclick = () => { undo(); $("toast").classList.remove("on"); };
+    $("toast").append(b);
+  }
   $("toast").classList.add("on");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 2200);
+  toastTimer = setTimeout(() => $("toast").classList.remove("on"), undo ? 5000 : 2200);
 }
 
 async function copyText(text, ok) {
@@ -1462,11 +1669,18 @@ function resRow(i) {
 }
 const liveRow = (title, sub) => `<div class="live"><button class="res-main" type="button" data-act="cold">${icon("search")}<span class="txt"><b>${title}</b><span>${sub}</span></span></button></div>`;
 
-function renderResults() {
+function renderResults(quick = false) {
   const box = $("results"), q = $("q").value.trim();
   Q.live++;
   if (!STATE.ready || !q) { box.hidden = true; return; }
-  const { scene } = STATE.settings, { hits, others } = searchCatalog(q, { scene });
+  if (LINK.test(q)) {
+    box.innerHTML = `<div class="res"><button class="res-main" type="button" data-act="open-link">${icon("radio")}<span class="txt"><b>Start radio from this link</b><span>${escapeHtml(q)}</span></span></button></div>`;
+    box.hidden = false;
+    return;
+  }
+  const { scene } = STATE.settings, found = searchCatalog(q, { scene, quick });
+  if (!found) return; // keep the last results on screen until the full search runs
+  const { hits, others } = found;
   box.innerHTML = `
     ${hits.map(resRow).join("")}
     ${!hits.length ? `<p class="sub-h">No ${scene < 0 ? "" : `${sceneName(scene)} `}match in the catalog</p>` : ""}
@@ -1474,6 +1688,24 @@ function renderResults() {
     ${q.length > 1 ? liveRow("Not listed? Look it up live", "Matches new songs by artist and mood") : ""}`;
   box.scrollTop = 0;
   box.hidden = false;
+}
+
+/** Link pasted into the main search or shared from another app: start its radio. */
+async function openLink(text) {
+  const vid = text.match(LINK)?.[1];
+  if (!vid) return;
+  goTab("radio");
+  $("results").innerHTML = '<p class="sub-h">Reading the link</p>';
+  $("results").hidden = false;
+  const token = ++Q.live, i = await matchLine(text);
+  if (token !== Q.live) return;
+  if (i !== null) { closeSearch(); startRadio([{ t: "track", i }]); return; }
+  try {
+    const d = await linkInfo(vid);
+    if (token !== Q.live) return;
+    $("q").value = normStr(`${d.artist} ${d.title}`);
+    coldSearch();
+  } catch { $("results").innerHTML = '<p class="sub-h">That link could not be read. Search by song name instead.</p>'; }
 }
 
 let coldHits = [];
@@ -1526,7 +1758,7 @@ function historyItems() {
 }
 
 /** Per-mood recommendations dealt out in proportion, so one mood never drowns another. */
-function buildWeekly() {
+function buildWeekly(head = []) {
   const hist = historyItems(), { theta, cap, fresh, scene } = STATE.settings;
   if (!hist.length) return [];
   const w = new Map(hist.map((h) => [h.i, h.w])), target = sceneSpace(scene);
@@ -1536,14 +1768,20 @@ function buildWeekly() {
     if (near.length) clusters = near;
   }
   const rng = mulberry32(STATE.noiseSeed);
+  const boost = fatigueBoost();
   const lanes = clusters.map((c) => ({
     weight: c.weight, taken: 0,
     recs: recommendTracks(planAnchors(c.items.map((i) => ({ i, w: w.get(i) })), scene).anchors, {
-      k: 30, theta, capArtist: cap, freshNoise: fresh ? FRESH_NOISE : 0, rng,
+      k: 30, theta, capArtist: cap, freshNoise: fresh ? FRESH_NOISE : 0, rng, boost,
       exclude: w.keys(), allow: scene < 0 ? null : (i) => langOf(i) === scene,
     }),
   }));
-  const out = [], seen = new Set(), perArtist = new Map();
+  const out = [...head], seen = new Set(head), perArtist = new Map();
+  for (const i of head) perArtist.set(STATE.canon[i], (perArtist.get(STATE.canon[i]) || 0) + 1);
+  for (const i of head) { // replay what was already dealt so each mood keeps its share
+    const lane = lanes.find((l) => l.recs.includes(i));
+    if (lane) { lane.recs.splice(lane.recs.indexOf(i), 1); lane.taken++; }
+  }
   while (out.length < 30) {
     const lane = lanes.filter((l) => l.recs.length).sort((a, b) => (a.taken + 1) / a.weight - (b.taken + 1) / b.weight)[0];
     if (!lane) break;
@@ -1552,6 +1790,7 @@ function buildWeekly() {
     seen.add(i); perArtist.set(a, (perArtist.get(a) || 0) + 1);
     lane.taken++; out.push(i);
   }
+  if (!head.length && out.length) recordExposure(out);
   return out;
 }
 
@@ -1592,17 +1831,19 @@ function renderPickedChips() {
   }).join("") + (rows.length > 24 ? `<span class="chip"><span>+${rows.length - 24} more</span></span>` : "");
 }
 
-function renderPickResults() {
+function renderPickResults(quick = false) {
   const box = $("pickResults"), inp = $("pickQ");
   if (!box || !inp) return;
   const q = inp.value.trim();
   if (!STATE.ready || !q) { box.hidden = true; return; }
-  if (/(?:[?&]v=|youtu\.be\/|\/shorts\/)([\w-]{11})/.test(q)) {
+  if (LINK.test(q)) {
     box.innerHTML = `<div class="live"><button class="res-main" type="button" data-act="pick-link">${icon("plus")}<span class="txt"><b>Add from YouTube link</b><span>${escapeHtml(q.slice(0, 48))}</span></span></button></div>`;
     box.hidden = false;
     return;
   }
-  const { hits } = searchCatalog(q, { limit: 7 });
+  const found = searchCatalog(q, { limit: 7, quick });
+  if (!found) return;
+  const { hits } = found;
   const existing = new Set((STATE.history.paste || []).map(([k]) => k));
   if (!hits.length) {
     box.innerHTML = `<div class="res"><span class="txt" style="padding:12px 14px;color:var(--muted)">No match for "${escapeHtml(q)}" — try fewer words or paste a YouTube link below.</span></div>`;
@@ -1629,9 +1870,8 @@ function addPickedTrack(i) {
     saveHistory();
   }
   renderPickedChips();
-  $("pickQ").value = "";
-  $("pickResults").hidden = true;
-  toast(`Added ${T(i)[1]}`);
+  renderPickResults();             // the row turns into "Added", the list stays for the next tap
+  $("pickQ").focus({ preventScroll: true });
 }
 
 function renderSummary() {
@@ -1639,7 +1879,7 @@ function renderSummary() {
   const n = historyItems().length;
   if (!n) { $("syncSummary").innerHTML = ""; return; }
   $("syncSummary").innerHTML = `<div class="summary"><p class="count">${plural(n, "song")} matched</p>
-    ${n < 3 ? `<p class="hint">Add a few more to unlock Discover Weekly.</p>` : `<div class="field-row">
+    ${n < 3 ? `<p class="hint">Add ${3 - n} more for Discover Weekly, ${4 - n} for Daily Mixes.</p>` : `<div class="field-row">
       <button class="btn" type="button" data-act="weekly">Generate Discover Weekly</button>
       ${n >= 4 ? `<button class="btn quiet" type="button" data-act="daily">Build Daily Mixes</button>` : ""}</div>`}
     <ul style="margin-top:16px">${Object.entries(SOURCES).filter(([s]) => STATE.history[s]?.length).map(([s, name]) =>
@@ -1701,7 +1941,7 @@ async function importTakeout(file) {
 
 async function importPaste() {
   if (!STATE.ready) return;
-  const lines = [...new Set($("pasteBox").value.split(/\n+/).map((s) => s.trim()).filter(Boolean))].slice(0, 300);
+  const lines = [...new Set(songLines($("pasteBox").value))].slice(0, 300);
   if (!lines.length) { setStatus("pasteStatus", "Paste at least one song or YouTube link first.", "bad"); return; }
   setStatus("pasteStatus", "Matching");
   const cur = new Map(STATE.history.paste || []);
@@ -1742,6 +1982,8 @@ function restoreSeeds() {
 function startRadio(seeds) {
   STATE.mode = "seeds";
   STATE.seeds = seeds;
+  STATE.steer = freshSteer();
+  STATE.home = false;
   STATE.noiseSeed = (Math.random() * 1e9) | 0;
   saveSeeds();
   runRadio();
@@ -1798,12 +2040,22 @@ const ACTIONS = {
   },
   more: (el) => { const row = el.closest(".tr"); trackSheet(Number(row.dataset.i), row.dataset.list); },
   toggle: togglePlay,
-  skip: () => { if (P.live) feedback("skip", -0.5); nextTrack(); },
+  skip: () => {
+    const i = P.i, live = P.live, last = peekNext() === undefined;
+    if (live && !last) {
+      feedback("skip", -0.5);
+      // An early skip says "wrong song". A late one mostly says "heard enough".
+      const early = audio.currentTime < 10, r = steerQueue({ i, w: early ? -1 : -0.4 });
+      if (early) steerToast(r, i, -1);
+    }
+    nextTrack();
+  },
   like: () => setLike(!isLiked(P.i)),
   start: (el) => { closeSheet(); closeSearch(); startRadio([{ t: "track", i: Number(el.dataset.i) }]); },
   "add-seed": (el) => {
     closeSheet(); closeSearch();
     STATE.seeds.push({ t: "track", i: Number(el.dataset.i) });
+    STATE.home = false;
     saveSeeds(); runRadio(); goTab("radio");
     toast("Added to this radio");
   },
@@ -1827,6 +2079,8 @@ const ACTIONS = {
     setTimeout(renderResults, 30);
   },
   cold: coldSearch,
+  "open-link": () => openLink($("q").value),
+  resume: () => { STATE.home = false; renderRadio(); },
   "cold-pick": (el) => {
     const h = coldHits[Number(el.dataset.n)];
     if (!h) return;
@@ -1878,7 +2132,7 @@ const ACTIONS = {
     buildMixes([...new Set(hits)], "sample");
     renderMixes();
   },
-  weekly: () => { STATE.mode = "weekly"; STATE.noiseSeed = (Math.random() * 1e9) | 0; saveSeeds(); runRadio(); goTab("radio"); scrolls.radio = 0; },
+  weekly: () => { STATE.mode = "weekly"; STATE.home = false; STATE.steer = freshSteer(); STATE.noiseSeed = (Math.random() * 1e9) | 0; saveSeeds(); runRadio(); goTab("radio"); scrolls.radio = 0; },
   daily: () => { STATE.mixes = null; scrolls.mixes = 0; goTab("mixes"); },
   forget: (el) => {
     const src = el.dataset.src;
@@ -1892,10 +2146,11 @@ const ACTIONS = {
   "paste-match": importPaste,
   "pick-add": (el) => addPickedTrack(Number(el.dataset.i)),
   "pick-link": async () => {
-    const q = $("pickQ").value.trim();
-    const i = await matchLine(q);
-    if (i !== null) addPickedTrack(i);
-    else toast("Could not match that YouTube link in the catalog");
+    const lines = songLines($("pickQ").value);
+    let n = 0;
+    for (const l of lines) { const i = await matchLine(l); if (i !== null) { addPickedTrack(i); n++; } }
+    if (n) { $("pickQ").value = ""; $("pickResults").hidden = true; }
+    toast(n ? `Added ${n} of ${lines.length}` : "That song is not in the catalog yet. Paste it in Radio to start from its artist.");
   },
   "drop-pick": (el) => {
     const k = songKey(Number(el.dataset.i));
@@ -1923,8 +2178,11 @@ document.addEventListener("click", (e) => {
 });
 
 let searchTimer, pickTimer;
-$("pickQ")?.addEventListener("input", () => { clearTimeout(pickTimer); pickTimer = setTimeout(renderPickResults, 70); });
-$("pickQ")?.addEventListener("focus", () => { if ($("pickQ").value.trim()) renderPickResults(); });
+$("pickQ")?.addEventListener("input", () => {
+  clearTimeout(pickTimer);
+  pickTimer = setTimeout(() => { renderPickResults(true); pickTimer = setTimeout(renderPickResults, 180); }, 70);
+});
+$("pickQ")?.addEventListener("focus", () => { $("pickBox").scrollIntoView({ block: "start", behavior: "smooth" }); if ($("pickQ").value.trim()) renderPickResults(); });
 $("pickQ")?.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { $("pickResults").hidden = true; return; }
   if (e.key !== "Enter") return;
@@ -1932,9 +2190,13 @@ $("pickQ")?.addEventListener("keydown", (e) => {
   clearTimeout(pickTimer);
   if (!STATE.ready) return;
   renderPickResults();
-  $("pickResults").querySelector('[data-act="pick-add"]:not([disabled]), [data-act="pick-link"]')?.click();
+  const first = $("pickResults").querySelector("button");
+  if (first?.disabled) toast("Already in your list"); else first?.click();
 });
-$("q").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(renderResults, 70); });
+$("q").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { renderResults(true); searchTimer = setTimeout(renderResults, 180); }, 70);
+});
 $("q").addEventListener("focus", () => { if ($("q").value.trim()) renderResults(); });
 $("q").addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSearch(false);
@@ -1943,7 +2205,7 @@ $("q").addEventListener("keydown", (e) => {
   clearTimeout(searchTimer);
   if (!STATE.ready) return;
   renderResults();
-  $("results").querySelector('[data-act="start"], [data-act="cold"]')?.click();
+  $("results").querySelector('[data-act="open-link"], [data-act="start"], [data-act="cold"]')?.click();
 });
 $("theta").addEventListener("input", (e) => setTheta(Number(e.target.value)));
 $("theta").addEventListener("pointerdown", () => $("tuneDial").classList.add("dragging"));
@@ -1968,8 +2230,21 @@ $("tkFile").addEventListener("change", (e) => {
   if (f) importTakeout(f).then(() => { e.target.value = ""; });
 });
 addEventListener("hashchange", showTab);
+// Tapping Radio (or the name) again: first back to the top, then to the start screen.
+for (const el of document.querySelectorAll('.mark, nav [data-tab="radio"]')) el.addEventListener("click", () => {
+  if (tab !== "radio" || !STATE.ready) return;
+  if (scrollY > 40) scrollTo({ top: 0, behavior: "smooth" });
+  else if (STATE.radio) { STATE.home = true; renderRadio(); }
+});
 if ("mediaSession" in navigator) {
-  for (const [a, fn] of [["play", togglePlay], ["pause", togglePlay], ["nexttrack", () => ACTIONS.skip()]]) {
+  const handlers = {
+    play: () => { if (P.live) audio.play().catch(() => {}); else togglePlay(); },
+    pause: () => audio.pause(),
+    nexttrack: () => ACTIONS.skip(),
+    previoustrack: () => prevTrack(),
+    seekto: (d) => { if (P.live) audio.currentTime = d.seekTime; },
+  };
+  for (const [a, fn] of Object.entries(handlers)) {
     try { navigator.mediaSession.setActionHandler(a, fn); } catch { /* action not supported */ }
   }
 }
@@ -1980,6 +2255,7 @@ function renderSkeleton() {
 
 function onReady() {
   if (STATE.settings.scene > 0 && !STATE.langCount[STATE.settings.scene]) STATE.settings.scene = -1;
+  if (STATE.settings.scene >= 0) STATE.settings.blend = false; // saved before v7
   $("q").placeholder = "Song or artist";
   restoreSeeds();
   renderPills();
@@ -1991,6 +2267,11 @@ function onReady() {
   if ($("q").value.trim()) renderResults();
   const user = store.get(LB_USER_KEY);
   if (user) { $("lbUser").value = user; syncListenBrainz(user, true); }
+  const p = new URLSearchParams(location.search), shared = ["url", "text", "title"].map((k) => p.get(k) || "").join(" ").trim();
+  if (shared) {
+    history.replaceState(null, "", location.pathname + location.hash);
+    if (LINK.test(shared)) openLink(shared); else { $("q").value = shared; renderResults(); }
+  }
 }
 
 renderSkeleton();
@@ -1999,3 +2280,13 @@ renderTuneDial();
 renderBandit();
 showTab();
 loadModel();
+
+if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+
+let touched = false;
+addEventListener("pointerdown", () => { touched = true; }, { once: true, capture: true });
+navigator.serviceWorker?.addEventListener("message", (e) => {
+  if (e.data !== "updated") return;
+  if (!touched && performance.now() < 5000) location.reload();
+  else toast("NextTrack was updated", () => location.reload(), "Reload");
+});
