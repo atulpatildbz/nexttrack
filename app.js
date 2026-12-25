@@ -685,6 +685,60 @@ function describeCluster(items) {
 
 /* ------------------------------------------------------------------ 5. Matching */
 
+/** Fast bounded Damerau-Levenshtein distance (returns > maxD immediately when exceeded). */
+function editDistLeq(a, b, maxD) {
+  const la = a.length, lb = b.length;
+  if (Math.abs(la - lb) > maxD) return maxD + 1;
+  if (a === b) return 0;
+  const prev2 = new Int16Array(lb + 1);
+  let prev = new Int16Array(lb + 1), cur = new Int16Array(lb + 1);
+  for (let j = 0; j <= lb; j++) prev[j] = j;
+  for (let i = 1; i <= la; i++) {
+    cur[0] = i;
+    let rowMin = i;
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lb; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && ca === b.charCodeAt(j - 2) && a.charCodeAt(i - 2) === b.charCodeAt(j - 1)) {
+        v = Math.min(v, prev2[j - 2] + 1);
+      }
+      cur[j] = v;
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > maxD) return maxD + 1;
+    prev2.set(prev);
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+  return prev[lb];
+}
+
+function fuzzyScan(tokens) {
+  const clean = tokens.filter((t) => t.length >= 3);
+  if (!clean.length) return [];
+  STATE.wordLists ||= STATE.searchKeys.map((k) => k.trim().split(" ").filter((w) => w.length >= 2));
+  const out = [];
+  for (let i = 0; i < STATE.N; i++) {
+    const words = STATE.wordLists[i];
+    let totalErr = 0, matched = 0;
+    for (const tok of clean) {
+      const maxD = tok.length >= 7 ? 2 : 1;
+      let best = maxD + 1;
+      for (const w of words) {
+        if (w.indexOf(tok) >= 0) { best = 0; break; }
+        const d = editDistLeq(tok, w, Math.min(maxD, best - 1));
+        if (d < best) { best = d; if (best === 0) break; }
+      }
+      if (best <= maxD) { matched++; totalErr += best; }
+      else break;
+    }
+    if (matched === clean.length) {
+      out.push([i, T(i)[4] * (spaceOf(i) ? 8 : 1) - 800 - totalErr * 250]);
+    }
+  }
+  return out;
+}
+
 function searchCatalog(query, { limit = 8, scene = -1 } = {}) {
   const nq = normStr(query);
   if (!nq) return { hits: [], others: [] };
@@ -711,6 +765,10 @@ function searchCatalog(query, { limit = 8, scene = -1 } = {}) {
     STATE.soundKeys ||= STATE.searchKeys.map(soundKey);
     const seen = new Set(hits.map((h) => h[0]));
     hits = hits.concat(scan(STATE.soundKeys, soundKey(nq).split(" "), () => -500).filter((h) => !seen.has(h[0])));
+  }
+  if (hits.length < 3 && nq.length >= 3) { // still sparse: try Damerau-Levenshtein typo match
+    const seen = new Set(hits.map((h) => h[0]));
+    hits = hits.concat(fuzzyScan(toks).filter((h) => !seen.has(h[0])));
   }
   const ids = hits.sort((a, b) => b[1] - a[1]).map((h) => h[0]);
   const inScene = scene < 0 ? ids : ids.filter((i) => langOf(i) === scene);
@@ -1321,7 +1379,7 @@ function renderMixes() {
   const { cards, source } = STATE.mixes;
   $("mixesBody").innerHTML = `
     <p class="list-meta" style="align-items:center"><span>${source === "sample" ? "Sample taste: indie, hip-hop, jazz, Hindi and Marathi" : `From ${plural(hist.length, "song")} you play. New every day.`}</span>
-    ${source === "sample" ? `<a href="#sync" style="white-space:nowrap;min-height:44px;display:flex;align-items:center">Use yours</a>` : ""}</p>
+    <a href="#sync" style="white-space:nowrap;min-height:44px;display:flex;align-items:center">${source === "sample" ? "Use yours" : "Add songs"}</a></p>
     <div class="mixes">${cards.map((c, n) => {
       const [a, b] = MIX_COLORS[n % MIX_COLORS.length], items = LISTS.get(c.id).items, open = STATE.openMix === n;
       return `<article class="mix"${open ? " data-open" : ""} style="--a:${a};--b:${b}">
@@ -1523,7 +1581,61 @@ function setStatus(id, msg, kind = "") {
   $(id).className = `status-line ${kind}`;
 }
 
+function renderPickedChips() {
+  const el = $("pickedChips");
+  if (!el || !STATE.ready) return;
+  const rows = (STATE.history.paste || []).map(([k]) => STATE.byKey.get(k)).filter((i) => i !== undefined);
+  if (!rows.length) { el.innerHTML = ""; return; }
+  el.innerHTML = rows.slice(0, 24).map((i) => {
+    const [artist, title] = T(i);
+    return `<button class="chip seed" type="button" data-act="drop-pick" data-i="${i}" aria-label="Remove ${escapeHtml(title)}"><span><em>${escapeHtml(title)}</em> · ${escapeHtml(artist)}${icon("close")}</span></button>`;
+  }).join("") + (rows.length > 24 ? `<span class="chip"><span>+${rows.length - 24} more</span></span>` : "");
+}
+
+function renderPickResults() {
+  const box = $("pickResults"), inp = $("pickQ");
+  if (!box || !inp) return;
+  const q = inp.value.trim();
+  if (!STATE.ready || !q) { box.hidden = true; return; }
+  if (/(?:[?&]v=|youtu\.be\/|\/shorts\/)([\w-]{11})/.test(q)) {
+    box.innerHTML = `<div class="live"><button class="res-main" type="button" data-act="pick-link">${icon("plus")}<span class="txt"><b>Add from YouTube link</b><span>${escapeHtml(q.slice(0, 48))}</span></span></button></div>`;
+    box.hidden = false;
+    return;
+  }
+  const { hits } = searchCatalog(q, { limit: 7 });
+  const existing = new Set((STATE.history.paste || []).map(([k]) => k));
+  if (!hits.length) {
+    box.innerHTML = `<div class="res"><span class="txt" style="padding:12px 14px;color:var(--muted)">No match for "${escapeHtml(q)}" — try fewer words or paste a YouTube link below.</span></div>`;
+    box.hidden = false;
+    return;
+  }
+  box.innerHTML = hits.map((i) => {
+    const [artist, title] = T(i), added = existing.has(songKey(i));
+    return `<div class="res"><button class="res-main" type="button" data-act="pick-add" data-i="${i}"${added ? " disabled" : ""}>
+      <span class="art">${artHtml(i)}</span>
+      <span class="txt"><b>${escapeHtml(title)}</b><span>${escapeHtml(artist)}${added ? " · Added" : ""}</span></span>
+      ${added ? "" : icon("plus")}
+    </button></div>`;
+  }).join("");
+  box.hidden = false;
+}
+
+function addPickedTrack(i) {
+  const k = songKey(i);
+  const cur = new Map(STATE.history.paste || []);
+  if (!cur.has(k)) {
+    cur.set(k, 2);
+    STATE.history.paste = [...cur.entries()];
+    saveHistory();
+  }
+  renderPickedChips();
+  $("pickQ").value = "";
+  $("pickResults").hidden = true;
+  toast(`Added ${T(i)[1]}`);
+}
+
 function renderSummary() {
+  renderPickedChips();
   const n = historyItems().length;
   if (!n) { $("syncSummary").innerHTML = ""; return; }
   $("syncSummary").innerHTML = `<div class="summary"><p class="count">${plural(n, "song")} matched</p>
@@ -1590,14 +1702,21 @@ async function importTakeout(file) {
 async function importPaste() {
   if (!STATE.ready) return;
   const lines = [...new Set($("pasteBox").value.split(/\n+/).map((s) => s.trim()).filter(Boolean))].slice(0, 300);
-  if (!lines.length) { setStatus("pasteStatus", "Paste at least one song first.", "bad"); return; }
+  if (!lines.length) { setStatus("pasteStatus", "Paste at least one song or YouTube link first.", "bad"); return; }
   setStatus("pasteStatus", "Matching");
-  const found = new Set(), missed = [];
-  for (const l of lines) { const i = await matchLine(l); if (i !== null) found.add(i); else missed.push(l); }
-  STATE.history.paste = [...found].map((i) => [songKey(i), 2]);
+  const cur = new Map(STATE.history.paste || []);
+  let newlyMatched = 0;
+  const missed = [];
+  for (const l of lines) {
+    const i = await matchLine(l);
+    if (i !== null) { cur.set(songKey(i), 2); newlyMatched++; }
+    else missed.push(l);
+  }
+  STATE.history.paste = [...cur.entries()];
   saveHistory();
-  setStatus("pasteStatus", `Matched ${found.size} of ${lines.length}.${missed.length ? ` Not found: ${missed.slice(0, 3).join("; ")}${missed.length > 3 ? ` and ${missed.length - 3} more` : ""}.` : ""}`, found.size ? "good" : "bad");
-  if (found.size) scrollTo({ top: 0, behavior: "smooth" });
+  renderPickedChips();
+  setStatus("pasteStatus", `Matched ${newlyMatched} of ${lines.length} (${cur.size} total in your list).${missed.length ? ` Not found: ${missed.slice(0, 3).join("; ")}${missed.length > 3 ? ` and ${missed.length - 3} more` : ""}.` : ""}`, newlyMatched ? "good" : "bad");
+  if (newlyMatched) scrollTo({ top: 0, behavior: "smooth" });
 }
 
 /* ---- Seeds + settings */
@@ -1766,6 +1885,19 @@ const ACTIONS = {
     toast(`${SOURCES[src]} removed`);
   },
   "paste-match": importPaste,
+  "pick-add": (el) => addPickedTrack(Number(el.dataset.i)),
+  "pick-link": async () => {
+    const q = $("pickQ").value.trim();
+    const i = await matchLine(q);
+    if (i !== null) addPickedTrack(i);
+    else toast("Could not match that YouTube link in the catalog");
+  },
+  "drop-pick": (el) => {
+    const k = songKey(Number(el.dataset.i));
+    STATE.history.paste = (STATE.history.paste || []).filter(([key]) => key !== k);
+    saveHistory();
+    renderPickedChips();
+  },
   "paste-clip": async () => {
     try {
       const t = await navigator.clipboard.readText();
@@ -1782,9 +1914,21 @@ document.addEventListener("click", (e) => {
   if (el && !el.disabled) { if (STATE.ready || el.dataset.act === "reload") ACTIONS[el.dataset.act]?.(el); return; }
   if (e.target === $("sheet")) closeSheet();
   if (!e.target.closest("#searchBox")) $("results").hidden = true;
+  if (!e.target.closest("#pickBox")) $("pickResults").hidden = true;
 });
 
-let searchTimer;
+let searchTimer, pickTimer;
+$("pickQ")?.addEventListener("input", () => { clearTimeout(pickTimer); pickTimer = setTimeout(renderPickResults, 70); });
+$("pickQ")?.addEventListener("focus", () => { if ($("pickQ").value.trim()) renderPickResults(); });
+$("pickQ")?.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { $("pickResults").hidden = true; return; }
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  clearTimeout(pickTimer);
+  if (!STATE.ready) return;
+  renderPickResults();
+  $("pickResults").querySelector('[data-act="pick-add"]:not([disabled]), [data-act="pick-link"]')?.click();
+});
 $("q").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(renderResults, 70); });
 $("q").addEventListener("focus", () => { if ($("q").value.trim()) renderResults(); });
 $("q").addEventListener("keydown", (e) => {
