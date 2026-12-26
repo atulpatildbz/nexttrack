@@ -383,3 +383,31 @@ Two Claude Opus 5.6 (High) sub-agents and Gemini Neon (High) ran deep audits of 
 - **YouTube links in main Radio search:** Pasting any YouTube or YouTube Music link into the main search bar now starts a radio directly.
 - **Playback & lock-screen fixes:** Auto-recovers from failed iTunes preview lookups, fixes lock-screen Pause/Previous/Seek controls, and debounces typo search to stop typing stalls on phones.
 - **Content-hashed deploys (`src/stamp_release.py`):** Stamps a `data_version` SHA into `meta.json` and `?v=<sha>` into `index.html` so cached phones update cleanly without mixing old and new binary files.
+
+---
+
+## 16. Phase 13: Fast YouTube Music IDs for Global Songs (42 Minutes Cut to 4.8 Minutes)
+
+Global songs in NextTrack came from Deezer playlists, so they had no YouTube `videoId`. Without a `videoId`, Global radios could not show real cover art, direct YouTube Music links, or the **Play all on YouTube** button.
+
+### Why the first approach was too slow
+
+1. Our first script (`src/resolve_global_vids.py`) searched YouTube Music one song at a time with 6 threads. That ran at 11 songs per second and needed **42 minutes** for all 30,000 Global songs.
+2. You asked us to finish in **less than 5 minutes**.
+3. Raising live search to 100 concurrent requests triggered YouTube rate limits (`HTTP 403`). We stopped live search immediately.
+
+### How we finished in 4.8 minutes with zero YouTube search calls
+
+1. We found two open YouTube Music metadata indices on HuggingFace:
+   - `LeData/media-metadata-ytmusic-playlists` (3,683 YouTube Music playlists, 50 MB).
+   - `maicomputer/yt-music-indexonly` (**155 million** official YouTube Music tracks across 155 Parquet files).
+2. We wrote `src/resolve_global_vids_bulk.py` to stream **only 4 columns** (`ytid`, `title`, `views`, and `artists.name`) from each Parquet file using HTTP Range reads. This cut each file from `107 MB` to `38 MB` and used **zero disk space**.
+3. Twelve parallel workers filtered 1 million rows per file in C++ (`pyarrow.compute`), matched normalized artist and title pairs, rejected unwanted live, remix, or cover versions, and selected the highest-view official studio track.
+4. All 155 files finished in **4.80 minutes (`287.9 seconds`)**.
+
+### Final live coverage (`data_version = a77b24caf2`)
+
+- **Global songs matched:** `27,579 / 30,000` (`91.9%`).
+- **Full NextTrack catalog matched:** `30,620 / 33,041` (`92.7%`, including all `3,041` Hindi and Marathi songs).
+- **Top-25 radio slot coverage:** `94.5%` across all 30,000 Global seeds, and **`98.3%`** across the top 5,000 popular Global seeds.
+- **Live on phone:** `src/stamp_release.py` updated `data_version` and pushed to GitHub Pages so **Play all on YouTube**, direct YouTube Music song links, and real cover art now work on Global radios.
