@@ -271,11 +271,15 @@ const STATE = {
   radio: null,          // {items, plan}
   settings: { theta: 0.45, cap: 2, fresh: true, scene: -1, blend: false, ...store.get(SETTINGS_KEY, {}) },
   policy: null,         // {arm, prop, by}
-  history: { lb: [], takeout: [], paste: [], likes: [], ...store.get(HISTORY_KEY, {}) }, // source -> [[songKey, plays]]
+  history: { lb: [], takeout: [], paste: [], likes: [], ytm: [], ...store.get(HISTORY_KEY, {}) }, // source -> [[songKey, plays]]
   mixes: null, openMix: 0,
   steer: { votes: [], ban: new Set() },
 };
 STATE.policy = { arm: nearestArm(STATE.settings.theta), prop: 1, by: "manual" };
+
+const NATIVE = window.NextTrackAndroid || null;
+let pendingNativeShare = "";
+let pendingNativeEvents = null;
 
 /** Playable lists by id, so rows, skip and auto-advance share one source of truth. */
 const LISTS = new Map();
@@ -1389,9 +1393,13 @@ function renderRadio() {
     return;
   }
   const artists = new Set(items.map((i) => STATE.canon[i])).size;
+  const vids = items.map(vidOf).filter(Boolean);
   $("radioBody").innerHTML = `
     <div class="acts">
-      <button class="btn" type="button" data-act="play-list" data-list="radio">${icon("play")}Play previews</button>
+      ${NATIVE && vids.length > 1
+        ? `<button class="btn" type="button" data-act="play-ytm-queue" data-list="radio">${icon("out")}Play in YT Music</button>
+           <button class="btn quiet" type="button" data-act="play-list" data-list="radio">${icon("play")}Previews</button>`
+        : `<button class="btn" type="button" data-act="play-list" data-list="radio">${icon("play")}Play previews</button>`}
       <button class="btn quiet" type="button" data-act="reshuffle">New picks</button>
       <button class="icon-btn" type="button" data-act="list-more" data-list="radio" aria-label="Copy, share or open this list">${icon("more")}</button>
     </div>
@@ -1590,8 +1598,11 @@ function renderMixes() {
           <span class="foot"><span>${plural(items.length, "song")}</span>${icon("chev")}</span>
         </button>
         ${open ? `<div class="mix-in"><div class="acts">
-          <button class="btn" type="button" data-act="play-list" data-list="${c.id}">${icon("play")}Play previews</button>
-          <button class="btn quiet" type="button" data-act="copy-list" data-list="${c.id}">${icon("copy")}Copy</button>
+          ${NATIVE && items.map(vidOf).filter(Boolean).length > 1
+            ? `<button class="btn" type="button" data-act="play-ytm-queue" data-list="${c.id}">${icon("out")}Play in YT Music</button>
+               <button class="btn quiet" type="button" data-act="play-list" data-list="${c.id}">${icon("play")}Previews</button>`
+            : `<button class="btn" type="button" data-act="play-list" data-list="${c.id}">${icon("play")}Play previews</button>
+               <button class="btn quiet" type="button" data-act="copy-list" data-list="${c.id}">${icon("copy")}Copy</button>`}
           <button class="icon-btn" type="button" data-act="list-more" data-list="${c.id}" aria-label="Share or open this mix">${icon("more")}</button>
         </div>${rowsHtml(items, c.id)}</div>` : ""}
       </article>`;
@@ -1623,11 +1634,16 @@ function listSheet(listId) {
   const l = LISTS.get(listId);
   if (!l) return;
   const vids = l.items.map(vidOf).filter(Boolean).slice(0, 50), d = `data-list="${listId}"`;
+  const playAllBtn = vids.length > 1
+    ? (NATIVE
+        ? item("play-ytm-queue", "out", `Play ${vids.length === l.items.length ? "all" : vids.length} in YouTube Music`, d)
+        : `<a class="sheet-item" href="https://www.youtube.com/watch_videos?video_ids=${vids.join(",")}" target="_blank" rel="noopener">${icon("out")}Play ${vids.length === l.items.length ? "all" : vids.length} on YouTube</a>`)
+    : "";
   openSheet(`
     <div class="sheet-head"><span class="txt"><b id="sheetTitle">${escapeHtml(l.title)}</b><span>${plural(l.items.length, "song")}</span></span></div>
-    ${vids.length > 1 ? `<a class="sheet-item" href="https://www.youtube.com/watch_videos?video_ids=${vids.join(",")}" target="_blank" rel="noopener">${icon("out")}Play ${vids.length === l.items.length ? "all" : vids.length} on YouTube</a>` : ""}
+    ${playAllBtn}
     ${item("copy-list", "copy", "Copy as text", d)}
-    ${navigator.share ? item("share-list", "share", "Share", d) : ""}
+    ${(navigator.share || NATIVE) ? item("share-list", "share", "Share", d) : ""}
     ${listId === "radio" ? item("start-over", "close", "Clear this radio") : ""}`);
 }
 
@@ -1646,6 +1662,7 @@ function toast(msg, undo, label = "Undo") {
 }
 
 async function copyText(text, ok) {
+  if (NATIVE && NATIVE.copyText) { try { NATIVE.copyText(text); toast(ok); return; } catch {} }
   try { await navigator.clipboard.writeText(text); toast(ok); return; } catch { /* fall through */ }
   const ta = Object.assign(document.createElement("textarea"), { value: text, readOnly: true });
   ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
@@ -1737,7 +1754,7 @@ function closeSearch(clear = true) {
 
 /* ------------------------------------------------------------------ 8. Import, events, boot */
 
-const SOURCES = { lb: "ListenBrainz", takeout: "YouTube Music history", paste: "Pasted songs", likes: "Liked here" };
+const SOURCES = { ytm: "YouTube Music auto-sync", lb: "ListenBrainz", takeout: "YouTube Music history", paste: "Pasted songs", likes: "Liked here" };
 
 function saveHistory() {
   if (!store.set(HISTORY_KEY, STATE.history)) toast("Storage is full or blocked, so this will not be remembered");
@@ -2068,10 +2085,25 @@ const ACTIONS = {
     toast("New picks ready");
   },
   "play-list": (el) => { const l = LISTS.get(el.dataset.list); if (l?.items.length) playTrack(l.items[0], el.dataset.list); },
+  "play-ytm-queue": (el) => {
+    const l = LISTS.get(el.dataset.list);
+    if (!l || !NATIVE) return;
+    const vids = l.items.map(vidOf).filter(Boolean).slice(0, 50);
+    if (!vids.length) { toast("No YouTube IDs in this list"); return; }
+    closeSheet();
+    toast(`Opening ${vids.length} songs in YouTube Music...`);
+    NATIVE.playAllInYouTubeMusic(vids.join(","));
+  },
+  "android-autosync": () => { if (NATIVE?.openNotificationAccessSettings) NATIVE.openNotificationAccessSettings(); },
   "list-more": (el) => listSheet(el.dataset.list),
   "copy-list": async (el) => { await copyText(listText(el.dataset.list), "List copied"); closeSheet(); },
   "copy-song": async (el) => { await copyText(songText(Number(el.dataset.i)), "Song name copied"); closeSheet(); },
-  "share-list": (el) => { navigator.share({ title: LISTS.get(el.dataset.list).title, text: listText(el.dataset.list) }).catch(() => {}); closeSheet(); },
+  "share-list": (el) => {
+    const l = LISTS.get(el.dataset.list);
+    if (NATIVE?.shareText) NATIVE.shareText(l.title, listText(el.dataset.list));
+    else navigator.share?.({ title: l.title, text: listText(el.dataset.list) }).catch(() => {});
+    closeSheet();
+  },
   artist: (el) => {
     closeSheet(); goTab("radio"); scrollTo({ top: 0 });
     STATE.settings.scene = -1; settingsChanged(); renderPills();
@@ -2160,8 +2192,8 @@ const ACTIONS = {
   },
   "paste-clip": async () => {
     try {
-      const t = await navigator.clipboard.readText();
-      if (!t.trim()) { toast("Clipboard is empty"); return; }
+      const t = NATIVE?.readClipboard ? NATIVE.readClipboard() : await navigator.clipboard.readText();
+      if (!t || !t.trim()) { toast("Clipboard is empty"); return; }
       const box = $("pasteBox");
       box.value = (box.value.trim() ? `${box.value.trim()}\n` : "") + t.trim();
       importPaste();
@@ -2272,7 +2304,75 @@ function onReady() {
     history.replaceState(null, "", location.pathname + location.hash);
     if (LINK.test(shared)) openLink(shared); else { $("q").value = shared; renderResults(); }
   }
+  if (NATIVE) {
+    window.nextTrackRefreshNativeSync?.();
+    if (pendingNativeShare) { const s = pendingNativeShare; pendingNativeShare = ""; window.nextTrackHandleShare(s); }
+    if (pendingNativeEvents) { const ev = pendingNativeEvents; pendingNativeEvents = null; window.nextTrackIngestYtmEvents(ev); }
+    try { const raw = NATIVE.consumeYtmEventsJson?.(); if (raw && raw !== "[]") window.nextTrackIngestYtmEvents(raw); } catch {}
+  }
 }
+
+window.nextTrackRefreshNativeSync = () => {
+  const blk = $("androidSyncBlock");
+  if (!blk || !NATIVE) return;
+  blk.hidden = false;
+  const on = !!NATIVE.isAutoSyncEnabled?.();
+  $("asBtn").textContent = on ? "Manage notification access" : "Enable auto-sync";
+  $("asBtn").classList.toggle("quiet", on);
+  setStatus("asStatus", on ? "Active — plays and early skips in YouTube Music sync automatically." : "Off — tap above and toggle NextTrack on under Notification Access.", on ? "good" : "");
+};
+
+window.nextTrackHandleShare = (text) => {
+  const s = String(text || "").trim();
+  if (!s) return;
+  if (!STATE.ready) { pendingNativeShare = s; return; }
+  goTab("radio");
+  if (LINK.test(s)) openLink(s);
+  else { $("q").value = s; renderResults(); }
+};
+
+window.nextTrackBack = () => {
+  if ($("sheet")?.open) { closeSheet(); return true; }
+  if (!$("results").hidden) { $("results").hidden = true; return true; }
+  if (!$("pickResults").hidden) { $("pickResults").hidden = true; return true; }
+  if (tab !== "radio") { goTab("radio"); return true; }
+  return false;
+};
+
+window.nextTrackIngestYtmEvents = (jsonStr) => {
+  if (!jsonStr || jsonStr === "[]") return;
+  if (!STATE.ready) { pendingNativeEvents = jsonStr; return; }
+  let evs;
+  try { evs = JSON.parse(jsonStr); } catch { return; }
+  if (!Array.isArray(evs) || !evs.length) return;
+  const cur = new Map(STATE.history.ytm || []);
+  let playsAdded = 0, skipsLogged = 0;
+  for (const e of evs) {
+    const i = matchSong({ artist: e.artist || "", title: e.title || "" });
+    if (i === null) continue;
+    const by = STATE.policy;
+    if (e.kind === "play") {
+      const k = songKey(i);
+      cur.set(k, (cur.get(k) || 0) + 1);
+      bandit.update(by.arm, 1.0, by.prop, "ytm-sync", { artist: T(i)[0], title: T(i)[1], evt: "ytm_play" });
+      playsAdded++;
+    } else if (e.kind === "skip") {
+      bandit.update(by.arm, -0.8, by.prop, "ytm-sync", { artist: T(i)[0], title: T(i)[1], evt: "ytm_skip" });
+      skipsLogged++;
+    }
+  }
+  if (playsAdded) {
+    STATE.history.ytm = [...cur].sort((a, b) => b[1] - a[1]).slice(0, 400);
+    saveHistory();
+  }
+  if (playsAdded || skipsLogged) {
+    renderBandit();
+    const parts = [];
+    if (playsAdded) parts.push(`${plural(playsAdded, "play")}`);
+    if (skipsLogged) parts.push(`${plural(skipsLogged, "skip")}`);
+    toast(`Synced ${parts.join(" & ")} from YouTube Music`);
+  }
+};
 
 renderSkeleton();
 renderPills();
@@ -2281,7 +2381,7 @@ renderBandit();
 showTab();
 loadModel();
 
-if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+if (!NATIVE && "serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
 
 let touched = false;
 addEventListener("pointerdown", () => { touched = true; }, { once: true, capture: true });

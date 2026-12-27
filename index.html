@@ -80,6 +80,15 @@
     <h1 id="syncH">Bring your listening</h1>
     <p class="lead">Matching happens on this device. Your files and pasted songs are not uploaded.</p>
 
+    <section id="androidSyncBlock" class="block" aria-labelledby="asH" hidden>
+      <h2 id="asH">Auto-sync with YouTube Music</h2>
+      <p id="asDesc" class="hint">Automatically detects songs you finish or skip in YouTube Music to update your Daily Mixes and bandit tuning — stays 100% on this phone.</p>
+      <div class="field-row">
+        <button class="btn" type="button" data-act="android-autosync" id="asBtn">Enable auto-sync</button>
+      </div>
+      <p id="asStatus" class="status-line" role="status"></p>
+    </section>
+
     <section class="block" aria-labelledby="ptH">
       <h2 id="ptH">Pick or paste songs</h2>
       <p class="hint">Search and tap songs below, or paste YouTube / YouTube Music links and song names.</p>
@@ -221,6 +230,6 @@
 <audio id="audio" preload="auto" playsinline></audio>
 
 <noscript><p style="padding:24px">NextTrack runs entirely in your browser and needs JavaScript turned on.</p></noscript>
-<script src="app.js?v=613dd6460c"></script>
+<script src="app.js?v=b4a145cf51"></script>
 </body>
 </html>

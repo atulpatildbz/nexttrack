@@ -411,3 +411,17 @@ Global songs in NextTrack came from Deezer playlists, so they had no YouTube `vi
 - **Full NextTrack catalog matched:** `30,620 / 33,041` (`92.7%`, including all `3,041` Hindi and Marathi songs).
 - **Top-25 radio slot coverage:** `94.5%` across all 30,000 Global seeds, and **`98.3%`** across the top 5,000 popular Global seeds.
 - **Live on phone:** `src/stamp_release.py` updated `data_version` and pushed to GitHub Pages so **Play all on YouTube**, direct YouTube Music song links, and real cover art now work on Global radios.
+
+---
+
+## 17. Phase 14: Native Android App Installed on Pixel 9 (`NextTrack.apk`)
+
+You asked to install NextTrack as a native Android app on your Pixel 9 over Wi-Fi debugging.
+
+### What we built (`android/`)
+
+1. **Offline-first APK (`6.9 MB`):** Bundled the full NextTrack web app and all `33,041` songs (`web/data/`) inside `android/assets/www/`. `MainActivity.java` serves these files locally inside a dark edge-to-edge WebView with zero network delay.
+2. **One-tap Play all in YouTube Music:** Static web pages cannot read YouTube's `303` queue redirect because of browser CORS limits. `MainActivity.java` resolves `https://www.youtube.com/watch_videos?video_ids=...` natively on a background thread, rewrites the `Location` URL to `music.youtube.com`, and opens the full 25-song queue directly inside the YouTube Music app.
+3. **Android Share receiver:** Sharing any song from YouTube Music to **NextTrack** starts a radio from that song right away.
+4. **Optional YouTube Music auto-sync (`YtmPlaybackListenerService.java`):** If you enable Notification Access in the **Sync** tab, NextTrack passively logs completed plays (`>= 30 s`) and early skips (`3 s` to `15 s`) from YouTube Music on-device to update your Daily Mixes and contextual bandit.
+5. **Fast repeatable build (`android/build_and_install.sh`):** Stamps `web/`, compiles with Android SDK 35 tools (`aapt2`, `javac`, `d8`, `zipalign`, `apksigner`), installs via `adb install -r`, and launches on the phone in seconds.
