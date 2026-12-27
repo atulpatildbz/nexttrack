@@ -334,12 +334,13 @@ async function loadModel() {
       bin("neighbors_idx.bin"), bin("neighbors_w.bin"), bin("emb_int8.bin"),
     ]);
     const N = meta.n_items, K = meta.top_k_neighbors, D = meta.emb_dim;
-    if (catalog.length !== N || idxB.byteLength !== N * K * 2 || wB.byteLength !== N * K || embB.byteLength !== N * D) {
+    const idxBytes = meta.idx_dtype === "uint32" ? 4 : 2;
+    if (catalog.length !== N || idxB.byteLength !== N * K * idxBytes || wB.byteLength !== N * K || embB.byteLength !== N * D) {
       throw new Error("the song files do not match each other");
     }
     Object.assign(STATE, {
       meta, catalog, N, nGlobal: meta.n_global ?? N,
-      nbrIdx: new Uint16Array(idxB), nbrW: new Uint8Array(wB), emb: new Int8Array(embB),
+      nbrIdx: idxBytes === 4 ? new Uint32Array(idxB) : new Uint16Array(idxB), nbrW: new Uint8Array(wB), emb: new Int8Array(embB),
     });
     buildIndexes();
     bar.style.transform = "scaleX(1)";
@@ -852,6 +853,7 @@ function fuzzyScan(tokens) {
       let best = maxD + 1;
       for (const w of words) {
         if (w.indexOf(tok) >= 0) { best = 0; break; }
+        if (Math.abs(w.length - tok.length) > maxD) continue;
         const d = editDistLeq(tok, w, Math.min(maxD, best - 1));
         if (d < best) { best = d; if (best === 0) break; }
       }

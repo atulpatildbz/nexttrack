@@ -425,3 +425,27 @@ You asked to install NextTrack as a native Android app on your Pixel 9 over Wi-F
 3. **Android Share receiver:** Sharing any song from YouTube Music to **NextTrack** starts a radio from that song right away.
 4. **Optional YouTube Music auto-sync (`YtmPlaybackListenerService.java`):** If you enable Notification Access in the **Sync** tab, NextTrack passively logs completed plays (`>= 30 s`) and early skips (`3 s` to `15 s`) from YouTube Music on-device to update your Daily Mixes and contextual bandit.
 5. **Fast repeatable build (`android/build_and_install.sh`):** Stamps `web/`, compiles with Android SDK 35 tools (`aapt2`, `javac`, `d8`, `zipalign`, `apksigner`), installs via `adb install -r`, and launches on the phone in seconds.
+
+---
+
+## 18. Phase 15: NextTrack v3 — 121,371-Song Catalog Scale-Up
+
+You noted that `33,041` songs felt too small, especially for recent releases, Hindi, and Marathi music. We scaled the offline catalog up **3.7×** to **`121,371` songs** and installed NextTrack v3 (`26 MB` APK) on your Pixel 9.
+
+### How we expanded the data (zero Spotify data)
+
+1. **Global (`112,768` songs, up from `30,000`):** Combined `16,110` deduplicated CC0 Deezer playlists with `1,676` fresh YouTube Music playlists from `LeData/media-metadata-ytmusic-playlists`, adding **`27,323` fresh 2024–2026 tracks** (such as *Laufey — From The Start*).
+2. **Hindi & Marathi (`8,603` songs, up from `3,041`):** Politely fetched `999` additional human-curated Hindi and Marathi playlists (`src/expand_hindi_marathi_playlists.py`) for `1,594` clean regional playlists total (`6,756` Hindi and `1,847` Marathi songs). Kept Indian LeData playlists cleanly in the regional graph so Marathi classics like *Zingaat* stay in Marathi instead of leaking into Global.
+
+### How we trained 121K songs on Apple M4 in 3 minutes
+
+1. Exact closed-form `EASE^R` (`25,000 × 25,000` Cholesky solve in `31 s`) covers the top `25,000` Global head songs (`src/build_v3_catalog.py`).
+2. Sparse `RP3beta` + `ItemKNN-BM25` scale across all `112,768` Global songs and fuse cleanly with the `EASE^R` head (`0.50 EASE^R + 0.35 RP3beta + 0.15 ItemKNN` on the head; `0.72 RP3beta + 0.28 ItemKNN` on the tail), sharing one unified 64-dim `BM25-SVD` embedding space.
+3. Exact `EASE^R` (`0.65`) + `RP3beta` (`0.35`) + 64-dim `BM25-SVD` solved the `8,603`-song Hindi and Marathi graph in `3.1 s`.
+4. Upgraded `neighbors_idx.bin` and `web/app.js` from `uint16` (max `65,535` songs) to `uint32`.
+
+### YouTube `videoId` coverage and phone install
+
+- Streamed the 155M-song HuggingFace YouTube Music Parquet index (`src/resolve_global_vids_bulk.py`) in `5.7 min` with zero YouTube API calls, matching **`96,541 / 112,768` (`85.6%`)** Global songs plus **100%** of Hindi and Marathi (`8,603 / 8,603`).
+- **Total verified YouTube IDs:** **`105,144 / 121,371` (`86.6%`)** — giving **`97.8%`** Play-all slot coverage on top-10K Global radios and **`88.4%`** across all `121,371` seeds.
+- Rebuilt `NextTrack.apk` (`v3.0.0`, `26 MB`), installed over Wi-Fi ADB on your Pixel 9, and synced GitHub Pages (`data_version = 8689411996`).

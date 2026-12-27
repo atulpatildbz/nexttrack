@@ -1,9 +1,9 @@
 {
-  "n_items": 33041,
-  "n_artists": 9921,
+  "n_items": 121371,
+  "n_artists": 30244,
   "top_k_neighbors": 48,
   "emb_dim": 64,
-  "emb_scale": 0.7938432097434998,
+  "emb_scale": 0.9995019435882568,
   "distilled_test_seed1": {
     "R-Precision": 0.16085,
     "Next5_Hit@10": 0.45987,
@@ -48,10 +48,10 @@
     "CatalogCoverage@50": 0.5053,
     "n_playlists": 922
   },
-  "n_global": 30000,
-  "n_hindi": 2316,
-  "n_marathi": 725,
-  "n_regional_playlists": 577,
+  "n_global": 112768,
+  "n_hindi": 6756,
+  "n_marathi": 1847,
+  "n_regional_playlists": 1594,
   "catalog_schema": [
     "artist",
     "title",
@@ -63,5 +63,6 @@
     "lang",
     "yt_vid"
   ],
-  "data_version": "a77b24caf2"
+  "data_version": "8689411996",
+  "idx_dtype": "uint32"
 }
